@@ -1,0 +1,14 @@
+<resources>
+    <style name="Theme.TvPlayer" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/bg_deep_gray</item>
+        <item name="android:colorBackground">@color/bg_deep_gray</item>
+        <item name="android:windowFullscreen">false</item>
+    </style>
+
+    <!-- 自绘内容弹窗：去掉系统弹窗底图与标题栏，由布局提供圆角深色卡片。 -->
+    <style name="Theme.TvPlayer.Dialog" parent="android:Theme.Material.Dialog.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimAmount">0.65</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

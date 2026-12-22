@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:layout_gravity="end|bottom"
+    android:layout_marginEnd="@dimen/safe_margin_horizontal"
+    android:layout_marginBottom="@dimen/safe_margin_vertical"
+    android:background="@drawable/mini_player_bg"
+    android:clickable="false"
+    android:descendantFocusability="blocksDescendants"
+    android:focusable="false"
+    android:focusableInTouchMode="false"
+    android:padding="2dp"
+    android:visibility="gone">
+
+    <com.dlna.tvplayer.playback.VideoOutputHost
+        android:id="@+id/mini_player_video"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clickable="false"
+        android:focusable="false"
+        android:focusableInTouchMode="false" />
+</FrameLayout>

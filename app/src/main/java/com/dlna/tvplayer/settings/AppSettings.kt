@@ -1,0 +1,39 @@
+package com.dlna.tvplayer.settings
+
+import android.content.Context
+import com.dlna.tvplayer.BuildConfig
+import com.dlna.tvplayer.playback.color.ColorOutputMode
+
+/** 应用设置（OpenSubtitles 凭据等），仅本地 SharedPreferences。 */
+class AppSettings(context: Context) {
+
+    private val prefs = context.applicationContext.getSharedPreferences("tvplayer_settings", Context.MODE_PRIVATE)
+
+    var openSubtitlesApiKey: String
+        get() = prefs.getString(KEY_API_KEY, "")?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: BuildConfig.OPEN_SUBTITLES_API_KEY.trim()
+        set(value) = prefs.edit().putString(KEY_API_KEY, value.trim()).apply()
+
+    var openSubtitlesUser: String
+        get() = prefs.getString(KEY_USER, "")?.trim().orEmpty()
+        set(value) = prefs.edit().putString(KEY_USER, value.trim()).apply()
+
+    fun hasApiKey(): Boolean = openSubtitlesApiKey.isNotBlank()
+
+    /** 首次在线搜索前展示隐私说明，确认后不再重复弹出（任务 6.2）。 */
+    var subtitlePrivacyAccepted: Boolean
+        get() = prefs.getBoolean(KEY_PRIVACY, false)
+        set(value) = prefs.edit().putBoolean(KEY_PRIVACY, value).apply()
+
+    /** 全局默认色彩输出模式；只保存请求模式，实际生效计划每次根据片源/设备/内核重新计算。 */
+    var colorOutputDefault: ColorOutputMode
+        get() = ColorOutputMode.fromStorageKey(prefs.getString(KEY_COLOR_DEFAULT, null))
+        set(value) = prefs.edit().putString(KEY_COLOR_DEFAULT, value.storageKey).apply()
+
+    private companion object {
+        const val KEY_API_KEY = "opensubtitles_api_key"
+        const val KEY_USER = "opensubtitles_user"
+        const val KEY_PRIVACY = "subtitle_privacy_accepted"
+        const val KEY_COLOR_DEFAULT = "color_output_default"
+    }
+}

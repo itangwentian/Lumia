@@ -1,0 +1,313 @@
+package com.dlna.tvplayer.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+
+/** 表结构与版本常量，独立于 `SQLiteOpenHelper` 以便单元测试直接校验。 */
+object MediaSchema {
+
+    const val VERSION = 4
+
+    const val TABLE_DEVICES = "devices"
+    const val TABLE_MEDIA = "media"
+    const val TABLE_WATCH = "watch_history"
+    const val TABLE_SUBTITLES = "subtitle_bindings"
+    const val TABLE_DEVICE_SYNC = "device_sync"
+    const val TABLE_COVERS = "covers"
+    const val TABLE_COVER_FAILURES = "cover_failures"
+
+    /** 已确认生效的封面索引：媒体身份字段用于 object_id 重建后的辅助确认。 */
+    val CREATE_COVERS: String = """
+        CREATE TABLE $TABLE_COVERS (
+            media_key TEXT PRIMARY KEY,
+            file_name TEXT NOT NULL,
+            source TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            sample_position_ms INTEGER,
+            device_udn TEXT,
+            object_id TEXT,
+            dir_path TEXT,
+            media_file_name TEXT,
+            size_bytes INTEGER,
+            duration_ms INTEGER,
+            width INTEGER NOT NULL DEFAULT 0,
+            height INTEGER NOT NULL DEFAULT 0
+        )
+    """.trimIndent()
+
+    /** 自动获取失败的退避记录（至少 30 分钟后才自动重试；手动更新可立即重试）。 */
+    val CREATE_COVER_FAILURES: String = """
+        CREATE TABLE $TABLE_COVER_FAILURES (
+            media_key TEXT PRIMARY KEY,
+            failed_at INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 1,
+            last_reason TEXT
+        )
+    """.trimIndent()
+
+    val CREATE_DEVICE_SYNC: String = """
+        CREATE TABLE $TABLE_DEVICE_SYNC (
+            device_id INTEGER PRIMARY KEY REFERENCES $TABLE_DEVICES(id) ON DELETE CASCADE,
+            control_url TEXT NOT NULL,
+            last_synced_at INTEGER NOT NULL,
+            system_update_id TEXT
+        )
+    """.trimIndent()
+
+    /**
+     * 观看记录以资源地址为真实身份：DLNA 的 object_id 会随服务端目录顺序变化而漂移，
+     * 不能作为观看记录与影片的绑定键，因此不使用会在媒体行重建时级联删除的外键。
+     */
+    val CREATE_WATCH: String = """
+        CREATE TABLE $TABLE_WATCH (
+            media_id INTEGER PRIMARY KEY,
+            position_ms INTEGER NOT NULL,
+            duration_ms INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            resource_url TEXT
+        )
+    """.trimIndent()
+
+    val CREATE_STATEMENTS: List<String> = listOf(
+        """
+        CREATE TABLE $TABLE_DEVICES (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            udn TEXT NOT NULL UNIQUE,
+            friendly_name TEXT NOT NULL,
+            description_url TEXT NOT NULL,
+            control_url TEXT NOT NULL,
+            model_name TEXT,
+            last_seen_at INTEGER NOT NULL
+        )
+        """.trimIndent(),
+        """
+        CREATE TABLE $TABLE_MEDIA (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            device_id INTEGER NOT NULL REFERENCES $TABLE_DEVICES(id) ON DELETE CASCADE,
+            object_id TEXT NOT NULL,
+            parent_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            is_container INTEGER NOT NULL,
+            upnp_class TEXT,
+            date TEXT,
+            duration_ms INTEGER,
+            resolution TEXT,
+            size_bytes INTEGER,
+            resource_url TEXT,
+            album_art_url TEXT,
+            scan_generation INTEGER NOT NULL,
+            child_count INTEGER,
+            thumbnail_url TEXT,
+            UNIQUE(device_id, object_id)
+        )
+        """.trimIndent(),
+        CREATE_WATCH,
+        """
+        CREATE TABLE $TABLE_SUBTITLES (
+            media_id INTEGER PRIMARY KEY REFERENCES $TABLE_MEDIA(id) ON DELETE CASCADE,
+            provider TEXT NOT NULL,
+            subtitle_file_id TEXT NOT NULL,
+            language TEXT,
+            display_name TEXT,
+            storage_path TEXT,
+            offset_ms INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL
+        )
+        """.trimIndent(),
+        CREATE_DEVICE_SYNC,
+        CREATE_COVERS,
+        CREATE_COVER_FAILURES,
+        "CREATE INDEX idx_covers_device_file ON $TABLE_COVERS(device_udn, media_file_name)",
+        "CREATE INDEX idx_media_parent ON $TABLE_MEDIA(device_id, parent_id)",
+        "CREATE INDEX idx_media_title ON $TABLE_MEDIA(title)",
+        "CREATE INDEX idx_media_resource_url ON $TABLE_MEDIA(resource_url)",
+        "CREATE INDEX idx_watch_resource_url ON $TABLE_WATCH(resource_url)",
+    )
+}
+
+class MediaDatabase(context: Context) : SQLiteOpenHelper(
+    context.applicationContext,
+    DATABASE_NAME,
+    null,
+    MediaSchema.VERSION,
+) {
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.setForeignKeyConstraintsEnabled(true)
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        MediaSchema.CREATE_STATEMENTS.forEach(db::execSQL)
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE ${MediaSchema.TABLE_MEDIA} ADD COLUMN child_count INTEGER")
+            db.execSQL(MediaSchema.CREATE_DEVICE_SYNC)
+        }
+        if (oldVersion < 3) {
+            migrateWatchHistory(db)
+        }
+        if (oldVersion < 4) {
+            db.execSQL("ALTER TABLE ${MediaSchema.TABLE_MEDIA} ADD COLUMN thumbnail_url TEXT")
+            db.execSQL(MediaSchema.CREATE_COVERS)
+            db.execSQL(MediaSchema.CREATE_COVER_FAILURES)
+            db.execSQL("CREATE INDEX idx_covers_device_file ON ${MediaSchema.TABLE_COVERS}(device_udn, media_file_name)")
+        }
+    }
+
+    /**
+     * v2 -> v3：观看记录改为按 resource_url 绑定真实文件。
+     * 旧版本以 (device_id, object_id) 为行身份原地覆盖媒体行；DLNA 的 object_id 漂移后，
+     * 旧观看进度会被“移植”到同名槽位的新影片上。迁移时按时长把错挂的记录改绑回真实文件，
+     * 无法唯一确定的错挂记录直接丢弃，避免从未播放的影片出现在“继续观看”。
+     */
+    private fun migrateWatchHistory(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE ${MediaSchema.TABLE_WATCH} RENAME TO $LEGACY_WATCH_TABLE")
+        db.execSQL(MediaSchema.CREATE_WATCH)
+        db.execSQL("CREATE INDEX idx_media_resource_url ON ${MediaSchema.TABLE_MEDIA}(resource_url)")
+        db.execSQL("CREATE INDEX idx_watch_resource_url ON ${MediaSchema.TABLE_WATCH}(resource_url)")
+
+        val rows = readLegacyWatchRows(db)
+        val claimedMediaIds = rows
+            .filterNot { WatchHistoryRepairPolicy.isDurationMismatch(it.watchDurationMs, it.mediaDurationMs) }
+            .mapTo(mutableSetOf()) { it.mediaId }
+
+        rows.forEach { row ->
+            val target = resolveLegacyWatchTarget(db, row, claimedMediaIds) ?: return@forEach
+            claimedMediaIds += target.mediaId
+            val values = ContentValues().apply {
+                put("media_id", target.mediaId)
+                put("position_ms", row.positionMs)
+                put("duration_ms", row.watchDurationMs)
+                put("updated_at", row.updatedAt)
+                val url = target.resourceUrl?.takeIf { it.isNotBlank() }
+                if (url == null) putNull("resource_url") else put("resource_url", url)
+            }
+            db.insertWithOnConflict(
+                MediaSchema.TABLE_WATCH,
+                null,
+                values,
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+        }
+
+        // 同一文件在重复目录树中可能残留多条旧记录：只保留最近播放的一条。
+        db.execSQL(
+            """
+            DELETE FROM ${MediaSchema.TABLE_WATCH}
+            WHERE resource_url IS NOT NULL AND resource_url != ''
+              AND EXISTS (
+                  SELECT 1 FROM ${MediaSchema.TABLE_WATCH} newer
+                  WHERE newer.resource_url = ${MediaSchema.TABLE_WATCH}.resource_url
+                    AND (newer.updated_at > ${MediaSchema.TABLE_WATCH}.updated_at
+                         OR (newer.updated_at = ${MediaSchema.TABLE_WATCH}.updated_at
+                             AND newer.media_id > ${MediaSchema.TABLE_WATCH}.media_id))
+              )
+            """.trimIndent(),
+        )
+        db.execSQL("DROP TABLE $LEGACY_WATCH_TABLE")
+    }
+
+    private fun readLegacyWatchRows(db: SQLiteDatabase): List<LegacyWatchRow> =
+        db.rawQuery(
+            """
+            SELECT w.media_id, w.position_ms, w.duration_ms, w.updated_at,
+                   m.device_id, m.resource_url, m.duration_ms
+            FROM $LEGACY_WATCH_TABLE w
+            JOIN ${MediaSchema.TABLE_MEDIA} m ON m.id = w.media_id
+            """.trimIndent(),
+            null,
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        LegacyWatchRow(
+                            mediaId = cursor.getLong(0),
+                            positionMs = cursor.getLong(1),
+                            watchDurationMs = cursor.getLong(2),
+                            updatedAt = cursor.getLong(3),
+                            deviceId = cursor.getLong(4),
+                            resourceUrl = if (cursor.isNull(5)) null else cursor.getString(5),
+                            mediaDurationMs = if (cursor.isNull(6)) null else cursor.getLong(6),
+                        ),
+                    )
+                }
+            }
+        }
+
+    private fun resolveLegacyWatchTarget(
+        db: SQLiteDatabase,
+        row: LegacyWatchRow,
+        claimedMediaIds: Set<Long>,
+    ): WatchTarget? {
+        if (!WatchHistoryRepairPolicy.isDurationMismatch(row.watchDurationMs, row.mediaDurationMs)) {
+            return WatchTarget(row.mediaId, row.resourceUrl)
+        }
+        val decision = WatchHistoryRepairPolicy.decideRepair(
+            findRepairCandidates(db, row, claimedMediaIds),
+        )
+        return when (decision) {
+            is WatchHistoryRepairPolicy.RepairDecision.Rebind ->
+                WatchTarget(decision.mediaId, decision.resourceUrl)
+            WatchHistoryRepairPolicy.RepairDecision.Drop -> null
+        }
+    }
+
+    private fun findRepairCandidates(
+        db: SQLiteDatabase,
+        row: LegacyWatchRow,
+        claimedMediaIds: Set<Long>,
+    ): List<WatchHistoryRepairPolicy.Candidate> {
+        val selection = buildString {
+            append("device_id = ? AND is_container = 0")
+            append(" AND resource_url IS NOT NULL AND resource_url != ''")
+            // rawQuery 参数按 TEXT 绑定，数值比较需用数字字面量，避免 INTEGER 与 TEXT 比较恒为真。
+            append(" AND duration_ms IS NOT NULL")
+            append(" AND ABS(duration_ms - ${row.watchDurationMs}) <= ")
+            append(WatchHistoryRepairPolicy.DURATION_MATCH_TOLERANCE_MS)
+            if (claimedMediaIds.isNotEmpty()) {
+                append(" AND id NOT IN (")
+                append(claimedMediaIds.joinToString(","))
+                append(")")
+            }
+        }
+        return db.rawQuery(
+            """
+            SELECT MIN(id), resource_url
+            FROM ${MediaSchema.TABLE_MEDIA}
+            WHERE $selection
+            GROUP BY resource_url
+            """.trimIndent(),
+            arrayOf(row.deviceId.toString()),
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(WatchHistoryRepairPolicy.Candidate(cursor.getLong(0), cursor.getString(1)))
+                }
+            }
+        }
+    }
+
+    private data class LegacyWatchRow(
+        val mediaId: Long,
+        val positionMs: Long,
+        val watchDurationMs: Long,
+        val updatedAt: Long,
+        val deviceId: Long,
+        val resourceUrl: String?,
+        val mediaDurationMs: Long?,
+    )
+
+    private data class WatchTarget(val mediaId: Long, val resourceUrl: String?)
+
+    private companion object {
+        const val DATABASE_NAME = "tvplayer.db"
+        const val LEGACY_WATCH_TABLE = "watch_history_v2_legacy"
+    }
+}

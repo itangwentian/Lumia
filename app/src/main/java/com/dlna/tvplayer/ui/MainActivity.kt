@@ -1,0 +1,723 @@
+package com.dlna.tvplayer.ui
+
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
+import android.annotation.SuppressLint
+import android.app.Dialog
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.view.doOnLayout
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.dlna.tvplayer.R
+import com.dlna.tvplayer.TvPlayerApp
+import com.dlna.tvplayer.databinding.ActivityMainBinding
+import com.dlna.tvplayer.databinding.ViewMiniPlayerBinding
+import com.dlna.tvplayer.data.ContinueItem
+import com.dlna.tvplayer.data.StoredMedia
+import com.dlna.tvplayer.dlna.DeviceRepository
+import com.dlna.tvplayer.ui.detail.DetailActivity
+import com.dlna.tvplayer.ui.home.ContinueAdapter
+import com.dlna.tvplayer.ui.home.CoverQuery
+import com.dlna.tvplayer.ui.home.HomeAdapter
+import com.dlna.tvplayer.ui.home.HomeEvent
+import com.dlna.tvplayer.ui.home.HomeListItem
+import com.dlna.tvplayer.ui.home.HomeListBuilder
+import com.dlna.tvplayer.ui.home.HomeListPatch
+import com.dlna.tvplayer.ui.home.HomeUiState
+import com.dlna.tvplayer.ui.home.HomeViewModel
+import com.dlna.tvplayer.ui.home.PosterLoader
+import com.dlna.tvplayer.ui.library.LibraryActivity
+import com.dlna.tvplayer.ui.player.PlayerActivity
+import com.dlna.tvplayer.ui.settings.SettingsActivity
+import androidx.lifecycle.ViewModelProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var homeAdapter: HomeAdapter
+    private lateinit var viewModel: HomeViewModel
+    private lateinit var miniPlayerHost: MiniPlayerHost
+    private lateinit var posterLoader: PosterLoader
+    private val container by lazy { (application as TvPlayerApp).container }
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private var savedScrollPosition = 0
+    private var initialContentHandled = false
+    private var lastGridFocused: View? = null
+    private var scrollPaused = false
+    private var hiddenContentLocked = false
+    private var adultUnlockPresses = 0
+    private var lastAdultUnlockPressAt = 0L
+    private var pendingScrollToUnlocked = false
+    private var lastBackPressAt = 0L
+    /** 上次装配列表时使用的状态；用于跳过只影响状态栏的扫描进度更新，避免扫描期间反复重建整页。 */
+    private var renderedState: HomeUiState? = null
+    /** 后台装配列表任务：装配期间收到的封面/元数据补丁先排队，装配完成后依次应用。 */
+    private var listBuildJob: Job? = null
+    private var buildGeneration = 0
+    private var buildingList = false
+    private val pendingPatches = ArrayList<HomeListPatch>()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        applyImmersiveMode()
+        miniPlayerHost = MiniPlayerHost(
+            activity = this,
+            binding = ViewMiniPlayerBinding.bind(binding.root.findViewById(R.id.mini_player)),
+            session = (application as TvPlayerApp).container.playback,
+        )
+
+        posterLoader = PosterLoader(
+            cache = container.mediaCache,
+            metadataRepository = container.mediaMetadata,
+            coverStore = container.coverStore,
+        )
+        viewModel = ViewModelProvider(this)[HomeViewModel::class.java]
+        setupGrid()
+        setupActions()
+        setupBackToExit()
+        observeState()
+        observeEvents()
+
+        savedScrollPosition = savedInstanceState?.getInt(KEY_SCROLL_POSITION) ?: 0
+
+        if (LocalNetworkAccess.isRequired() && !LocalNetworkAccess.isGranted(this)) {
+            LocalNetworkAccess.request(this, REQUEST_LOCAL_NETWORK)
+        } else {
+            onLocalNetworkReady()
+        }
+    }
+
+    private fun setupGrid() {
+        homeAdapter = HomeAdapter(
+            posterLoader = posterLoader,
+            titleResolver = MediaTitleResolver(container.mediaMetadata),
+            onMediaClick = { media -> openMedia(media) },
+            onContinueClick = { item -> openMedia(item.media) },
+            onPosterFocused = ::ensureFocusedPosterVisible,
+            onMediaLongPress = { media -> showOptionsMenu(mediaOverride = media) },
+            onContinueLongPress = { item -> showOptionsMenu(continueOverride = item) },
+            onCoverVisible = { mediaId -> viewModel.onCoverVisible(mediaId) },
+        )
+        val layoutManager = GridLayoutManager(this, HomeListBuilder.COLUMNS)
+        layoutManager.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+            override fun getSpanSize(position: Int): Int {
+                val item = homeAdapter.currentList.getOrNull(position)
+                return if (item is HomeListItem.Poster) 1 else HomeListBuilder.COLUMNS
+            }
+        }
+        layoutManager.initialPrefetchItemCount = PREFETCH_ITEM_COUNT
+        binding.homeGrid.layoutManager = layoutManager
+        binding.homeGrid.adapter = homeAdapter
+        binding.homeGrid.itemAnimator = null
+        // 固定条目尺寸 + 提高离屏缓存与回收池容量：6 列海报快速滚动时复用条目视图，减少反复创建/绑定。
+        binding.homeGrid.setHasFixedSize(true)
+        binding.homeGrid.setItemViewCacheSize(ITEM_VIEW_CACHE_SIZE)
+        homeAdapter.configureRecycledViewPool(binding.homeGrid.recycledViewPool)
+        binding.homeGrid.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                val paused = newState != RecyclerView.SCROLL_STATE_IDLE
+                if (paused == scrollPaused) return
+                scrollPaused = paused
+                container.coverEngine.setScrollPaused(paused)
+            }
+        })
+    }
+
+    /**
+     * 聚焦海报会按 [HomeAdapter.FOCUS_SCALE] 放大，滚动时把放大后的完整可见范围（含上下安全间距）
+     * 纳入视口，避免焦点框在网格顶部或底部被裁切。
+     */
+    private fun ensureFocusedPosterVisible(view: View) {
+        val grid = binding.homeGrid
+        val margin = (resources.displayMetrics.density * 8f).toInt()
+        grid.post {
+            if (!view.isFocused || view.parent !== grid) return@post
+            val centerY = (view.top + view.bottom) / 2f
+            val halfHeight = (view.bottom - view.top) / 2f * HomeAdapter.FOCUS_SCALE
+            val scaledTop = centerY - halfHeight
+            val scaledBottom = centerY + halfHeight
+            val visibleTop = margin
+            val visibleBottom = grid.height - margin
+            val dy = when {
+                scaledTop < visibleTop -> (scaledTop - visibleTop).toInt()
+                scaledBottom > visibleBottom -> (scaledBottom - visibleBottom).toInt()
+                else -> 0
+            }
+            if (dy != 0) {
+                grid.stopScroll()
+                grid.smoothScrollBy(0, dy)
+            }
+        }
+    }
+
+    private fun setupActions() {
+        binding.homeStatus.setOnClickListener { showDevicePicker() }
+    }
+
+    /** 首页按遥控器返回键：首次仅提示，[EXIT_BACK_INTERVAL_MS] 内再次按下才退出应用。 */
+    private fun setupBackToExit() {
+        onBackPressedDispatcher.addCallback(this) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastBackPressAt <= EXIT_BACK_INTERVAL_MS) {
+                finish()
+            } else {
+                lastBackPressAt = now
+                Toast.makeText(this@MainActivity, R.string.home_exit_hint, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** 有封面与简介的影视先进入介绍页，在该页面按“立即播放”开始播放；否则保持直接播放。 */
+    private fun openMedia(media: StoredMedia) {
+        val request = CoverQuery.fromTitle(media.title, media.durationMs)
+        val meta = request?.let { container.mediaMetadata.peek(it) }
+        val hasLocalCover = !media.albumArtUrl.isNullOrBlank()
+        if (request != null && meta != null && meta.isDetailReady(hasLocalCover)) {
+            DetailActivity.start(
+                this,
+                media.id,
+                request.cacheKey,
+                meta.title.ifBlank { media.title },
+                media.title,
+                media.durationMs,
+                media.albumArtUrl,
+            )
+        } else {
+            PlayerActivity.start(this, media.id)
+        }
+    }
+
+    /**
+     * 首页按遥控器“选项”键（菜单键）弹出媒体源、重新扫描、设置等入口；
+     * 顶栏不再放置操作按钮。
+     * 网格到顶后向上进入顶栏状态区（仅多设备可切换时可聚焦），顶栏向下回到网格。
+     * RecyclerView 在最顶/最底无法继续滚动时 focusSearch 返回 null，需要在这里接管边界焦点。
+     */
+    @SuppressLint("RestrictedApi")
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_MENU -> {
+                    resetAdultUnlockPresses()
+                    showOptionsMenu()
+                    return true
+                }
+
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    resetAdultUnlockPresses()
+                    if (binding.homeGrid.hasFocus() && isAtTopFocusableRow()) {
+                        if (binding.homeStatus.isFocusable) {
+                            lastGridFocused = binding.homeGrid.findFocus()
+                            return binding.homeStatus.requestFocus()
+                        }
+                    }
+                }
+
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (currentFocus?.id == R.id.home_status) {
+                        if (restoreGridFocus()) return true
+                    }
+                    if (canTriggerAdultUnlock()) {
+                        // 只统计连续点按：长按产生的重复事件既不计数也不透传。
+                        if (event.repeatCount == 0) countAdultUnlockPress()
+                        return true
+                    }
+                    resetAdultUnlockPresses()
+                }
+
+                else -> resetAdultUnlockPresses()
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    /** 列表已滑到底部且仍存在未解锁的成人分组时，下键连按才计入解锁。 */
+    private fun canTriggerAdultUnlock(): Boolean =
+        hiddenContentLocked &&
+            !viewModel.uiState.value.adultUnlocked &&
+            binding.homeGrid.hasFocus() &&
+            isAtBottomFocusableRow()
+
+    /**
+     * 列表底部快速连按 [ADULT_UNLOCK_PRESS_COUNT] 次下键即解锁隐藏分组，类似安卓连点版本号进入开发者模式；
+     * 相邻两次点按间隔超过 [ADULT_UNLOCK_PRESS_INTERVAL_MS] 时重新计数。
+     */
+    private fun countAdultUnlockPress() {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastAdultUnlockPressAt > ADULT_UNLOCK_PRESS_INTERVAL_MS) adultUnlockPresses = 0
+        lastAdultUnlockPressAt = now
+        adultUnlockPresses++
+        if (adultUnlockPresses < ADULT_UNLOCK_PRESS_COUNT) return
+        adultUnlockPresses = 0
+        hiddenContentLocked = false
+        pendingScrollToUnlocked = true
+        viewModel.unlockAdult()
+        Toast.makeText(this, R.string.home_adult_unlocked, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun resetAdultUnlockPresses() {
+        adultUnlockPresses = 0
+    }
+
+    /** 当前焦点若位于“继续观看”横排卡片上，返回对应条目。 */
+    private fun focusedContinueItem(): ContinueItem? {
+        val focused = currentFocus ?: return null
+        var parent: View? = focused
+        while (parent != null && parent.id != R.id.continue_list) {
+            parent = parent.parent as? View
+        }
+        val list = parent as? RecyclerView ?: return null
+        val itemView = list.findContainingItemView(focused) ?: return null
+        val position = list.getChildAdapterPosition(itemView)
+        if (position == RecyclerView.NO_POSITION) return null
+        val adapter = list.adapter as? ContinueAdapter ?: return null
+        return adapter.itemAt(position)
+    }
+
+    /** 当前焦点所在的视频（继续观看卡片或海报卡片）。 */
+    private fun focusedMedia(): StoredMedia? {
+        focusedContinueItem()?.let { return it.media }
+        val focused = currentFocus ?: return null
+        val itemView = binding.homeGrid.findContainingItemView(focused) ?: return null
+        val position = binding.homeGrid.getChildAdapterPosition(itemView)
+        if (position == RecyclerView.NO_POSITION) return null
+        return (homeAdapter.currentList.getOrNull(position) as? HomeListItem.Poster)?.media
+    }
+
+    /** 遥控器选项键菜单：媒体源、重新扫描、设置；未发现设备且超时时附带手动添加；选中视频时附带更新元数据。 */
+    private fun showOptionsMenu(
+        mediaOverride: StoredMedia? = null,
+        continueOverride: ContinueItem? = null,
+    ) {
+        val state = viewModel.uiState.value
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        val continueItem = continueOverride ?: focusedContinueItem()
+        if (continueItem != null) {
+            actions += getString(R.string.home_remove_watch_record) to {
+                viewModel.removeWatchRecord(continueItem.media.id)
+            }
+        }
+        val media = mediaOverride ?: continueOverride?.media ?: focusedMedia()
+        media?.let {
+            val updating = it.id in state.coversUpdating
+            actions += if (updating) {
+                getString(R.string.cover_update_in_progress) to {}
+            } else {
+                getString(R.string.cover_update_action) to { viewModel.refreshCover(it) }
+            }
+            actions += getString(R.string.home_update_meta_current) to {
+                viewModel.refreshMetadata(it)
+            }
+        }
+        actions += getString(R.string.home_library) to { viewModel.openLibrary() }
+        if (state.devices.isEmpty() && state.discovery == DeviceRepository.DiscoveryState.TROUBLESHOOT) {
+            actions += getString(R.string.home_manual_add) to { showManualAddDialog() }
+        }
+        actions += getString(R.string.home_rescan) to { viewModel.rescan() }
+        actions += getString(R.string.home_settings) to { SettingsActivity.start(this) }
+        showActionMenu(actions)
+    }
+
+    /**
+     * 选项菜单弹窗：自绘深色圆角卡片与金色焦点框（原生列表弹窗在电视上既无焦点反馈、字号也偏小），
+     * 选中后先关闭菜单再执行动作；按返回键直接关闭，因此不再放置取消按钮。
+     */
+    private fun showActionMenu(actions: List<Pair<String, () -> Unit>>) {
+        if (actions.isEmpty()) return
+        val content = layoutInflater.inflate(R.layout.dialog_options_menu, null)
+        val list = content.findViewById<LinearLayout>(R.id.options_menu_list)
+        val dialog = Dialog(this, R.style.Theme_TvPlayer_Dialog)
+        actions.forEach { (label, action) ->
+            val row = layoutInflater.inflate(R.layout.item_options_menu_row, list, false)
+            row.findViewById<TextView>(R.id.option_row_title).text = label
+            row.setOnClickListener {
+                dialog.dismiss()
+                action()
+            }
+            list.addView(row)
+        }
+        dialog.setContentView(content)
+        dialog.setCanceledOnTouchOutside(true)
+        dialog.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                dialog.dismiss()
+                true
+            } else {
+                false
+            }
+        }
+        dialog.setOnShowListener { list.getChildAt(0)?.requestFocus() }
+        dialog.show()
+    }
+
+    private fun restoreGridFocus(): Boolean {
+        val previous = lastGridFocused
+        if (previous != null && previous.isAttachedToWindow && previous.visibility == View.VISIBLE &&
+            previous.requestFocus()
+        ) {
+            return true
+        }
+        val grid = binding.homeGrid
+        for (i in 0 until grid.childCount) {
+            val child = grid.getChildAt(i) ?: continue
+            if (focusFirstFocusableView(child)) return true
+        }
+        return false
+    }
+
+    private fun focusFirstFocusableView(view: View): Boolean {
+        if (view.visibility != View.VISIBLE) return false
+        // RecyclerView 容器本身不可聚焦，继续寻找其内部的卡片。
+        if (view is RecyclerView) {
+            for (i in 0 until view.childCount) {
+                val child = view.getChildAt(i) ?: continue
+                if (focusFirstFocusableView(child)) return true
+            }
+            return false
+        }
+        if (view.isFocusable && view.requestFocus()) return true
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                val child = view.getChildAt(i) ?: continue
+                if (focusFirstFocusableView(child)) return true
+            }
+        }
+        return false
+    }
+
+    /** 列表已到底且当前获焦项位于网格最下方的一行可聚焦条目上。 */
+    private fun isAtBottomFocusableRow(): Boolean {
+        val grid = binding.homeGrid
+        val layoutManager = grid.layoutManager as? GridLayoutManager ?: return false
+        val lastPosition = (grid.adapter?.itemCount ?: 0) - 1
+        // 底部 padding 可能残留少量可滚动距离，不能只依赖 canScrollVertically；
+        // 只要最后一个条目已进入可视区域，且焦点位于最下方一行即可触发。
+        if (lastPosition < 0 || layoutManager.findLastVisibleItemPosition() < lastPosition) return false
+        val focused = grid.findFocus() ?: return false
+        var direct: View? = focused
+        while (direct != null && direct.parent !== binding.homeGrid) {
+            direct = direct.parent as? View
+        }
+        direct ?: return false
+        var bottomMost = Int.MIN_VALUE
+        for (i in 0 until binding.homeGrid.childCount) {
+            val child = binding.homeGrid.getChildAt(i) ?: continue
+            if (child.visibility == View.VISIBLE && containsFocusable(child)) {
+                bottomMost = maxOf(bottomMost, child.bottom)
+            }
+        }
+        return bottomMost != Int.MIN_VALUE && direct.bottom >= bottomMost - 1
+    }
+
+    /** 当前获焦项是否位于网格最上方的一行可聚焦条目上。 */
+    private fun isAtTopFocusableRow(): Boolean {
+        val focused = binding.homeGrid.findFocus() ?: return false
+        var direct: View? = focused
+        while (direct != null && direct.parent !== binding.homeGrid) {
+            direct = direct.parent as? View
+        }
+        direct ?: return false
+        var topMost = Int.MAX_VALUE
+        for (i in 0 until binding.homeGrid.childCount) {
+            val child = binding.homeGrid.getChildAt(i) ?: continue
+            if (child.visibility == View.VISIBLE && containsFocusable(child)) {
+                topMost = minOf(topMost, child.top)
+            }
+        }
+        return topMost != Int.MAX_VALUE && direct.top <= topMost + 1
+    }
+
+    private fun containsFocusable(view: View): Boolean {
+        if (view.visibility != View.VISIBLE) return false
+        if (view is RecyclerView) {
+            for (i in 0 until view.childCount) {
+                val child = view.getChildAt(i) ?: continue
+                if (containsFocusable(child)) return true
+            }
+            return false
+        }
+        if (view.isFocusable) return true
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                val child = view.getChildAt(i) ?: continue
+                if (containsFocusable(child)) return true
+            }
+        }
+        return false
+    }
+
+    private fun showDevicePicker() {
+        val devices = viewModel.uiState.value.devices
+        if (devices.size < 2) return
+        val selected = devices.indexOfFirst { it.udn == viewModel.uiState.value.selectedDevice?.udn }
+        android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.home_select_device_title)
+            .setSingleChoiceItems(devices.map { it.friendlyName }.toTypedArray(), selected) { dialog, index ->
+                viewModel.selectDevice(devices[index])
+                dialog.dismiss()
+            }
+            .setNegativeButton(R.string.home_manual_add_cancel, null)
+            .show()
+    }
+
+    private fun showManualAddDialog() {
+        val input = EditText(this).apply {
+            hint = getString(R.string.home_manual_add_hint)
+            setSingleLine()
+        }
+        val container = FrameLayout(this).apply {
+            setPadding(48, 24, 48, 0)
+            addView(input)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.home_manual_add_title)
+            .setView(container)
+            .setPositiveButton(R.string.home_manual_add_confirm) { _, _ ->
+                viewModel.addManualDevice(input.text.toString())
+            }
+            .setNegativeButton(R.string.home_manual_add_cancel, null)
+            .show()
+    }
+
+    private fun observeState() {
+        uiScope.launch {
+            viewModel.uiState.collect { state -> render(state) }
+        }
+        uiScope.launch {
+            viewModel.patches.collect { patch -> onPatch(patch) }
+        }
+    }
+
+    /** 局部补丁：只刷新对应海报/标题，不重建整张列表；列表正在后台装配时先排队。 */
+    private fun onPatch(patch: HomeListPatch) {
+        when (patch) {
+            is HomeListPatch.MetaVersions -> patch.updates.keys.forEach { posterLoader.invalidate(it) }
+            is HomeListPatch.Covers -> Unit
+        }
+        if (buildingList) {
+            pendingPatches += patch
+            return
+        }
+        homeAdapter.applyPatch(patch)
+    }
+
+    private fun observeEvents() {
+        uiScope.launch {
+            viewModel.events.collect { event ->
+                when (event) {
+                    is HomeEvent.Message -> Toast.makeText(this@MainActivity, event.text, Toast.LENGTH_LONG).show()
+                    is HomeEvent.OpenLibrary ->
+                        LibraryActivity.start(this@MainActivity, event.device.udn, event.device.controlUrl)
+                }
+            }
+        }
+    }
+
+    private fun render(state: HomeUiState) {
+        binding.homeStatus.text = when {
+            state.scanning?.running == true ->
+                getString(R.string.home_scanning, state.scanning.indexed)
+
+            state.selectedDevice != null && state.devices.size > 1 ->
+                getString(
+                    R.string.home_device_label_multiple,
+                    state.selectedDevice.friendlyName,
+                    state.devices.size,
+                )
+            state.selectedDevice != null -> getString(R.string.home_device_label, state.selectedDevice.friendlyName)
+            state.discovery == DeviceRepository.DiscoveryState.SEARCHING -> getString(R.string.home_searching)
+            else -> getString(R.string.home_no_device)
+        }
+        binding.homeStatus.isFocusable = state.devices.size > 1
+        binding.homeStatus.isClickable = state.devices.size > 1
+        if (!shouldRebuildList(state)) return
+        android.util.Log.i("StartupPerf", "render rebuild all=${state.allVideos.size} continue=${state.continueWatching.size}")
+        renderedState = state
+        // 海量列表的索引/分组装配放到后台线程，避免主线程卡顿；被更新的装配取消时丢弃旧结果。
+        buildGeneration++
+        val generation = buildGeneration
+        buildingList = true
+        listBuildJob?.cancel()
+        listBuildJob = uiScope.launch {
+            val tBuild = android.os.SystemClock.elapsedRealtime()
+            val built = withContext(Dispatchers.Default) { HomeListBuilder.buildDetailed(state) }
+            val items = built.items
+            android.util.Log.i("StartupPerf", "list build ${android.os.SystemClock.elapsedRealtime() - tBuild}ms items=${items.size}")
+            if (generation != buildGeneration) return@launch
+            hiddenContentLocked = built.hasLockedHiddenGroup
+            if (!hiddenContentLocked) resetAdultUnlockPresses()
+            buildingList = false
+            val queuedPatches = pendingPatches.toList()
+            pendingPatches.clear()
+            val tSubmit = android.os.SystemClock.elapsedRealtime()
+            homeAdapter.submitList(items) {
+                android.util.Log.i("StartupPerf", "list applied ${android.os.SystemClock.elapsedRealtime() - tSubmit}ms")
+                if (pendingScrollToUnlocked) {
+                    pendingScrollToUnlocked = false
+                    val unlockedIndex = homeAdapter.currentList
+                        .indexOfFirst { it is HomeListItem.Header && it.hidden }
+                    if (unlockedIndex >= 0) binding.homeGrid.smoothScrollToPosition(unlockedIndex)
+                }
+                // 滚动位置与初始焦点只在首屏内容就绪时处理一次；后续扫描进度、元数据刷新等状态更新
+                // 不能重新提交列表或抢走焦点，否则正在上下浏览时黄色焦点框会被拉回旧卡片。
+                if (initialContentHandled) return@submitList
+                val hasCards = homeAdapter.currentList.any {
+                    it is HomeListItem.Poster || it is HomeListItem.ContinueRow
+                }
+                if (!hasCards) return@submitList
+                initialContentHandled = true
+                if (savedScrollPosition > 0) {
+                    binding.homeGrid.scrollToPosition(savedScrollPosition)
+                } else {
+                    binding.homeGrid.doOnLayout { selectFirstFocusable() }
+                }
+            }
+            queuedPatches.forEach { homeAdapter.applyPatch(it) }
+        }
+    }
+
+    /** 只有影响列表结构的字段变化时才重新装配列表；封面/元数据版本变化走局部补丁，扫描进度等变化不重建。 */
+    private fun shouldRebuildList(state: HomeUiState): Boolean {
+        val previous = renderedState ?: return true
+        if (previous === state) return false
+        if (previous.adultUnlocked != state.adultUnlocked) return true
+        if (previous.allVideos !== state.allVideos) return true
+        if (previous.continueWatching !== state.continueWatching) return true
+        if (previous.directoryTitles !== state.directoryTitles) return true
+        if (previous.directoryParents !== state.directoryParents) return true
+        if (previous.devices != state.devices) return true
+        if (previous.discovery != state.discovery) return true
+        // 列表为空时首页只显示一条说明行，其文案随扫描/查找状态变化，需要跟着更新。
+        return homeAdapter.currentList.none {
+            it is HomeListItem.Poster || it is HomeListItem.ContinueRow
+        }
+    }
+
+    /** TV 焦点初始落在首个可聚焦条目（优先继续观看卡片），已有焦点时不抢焦点。 */
+    private fun selectFirstFocusable() {
+        if (binding.homeGrid.findFocus() != null) return
+        val grid = binding.homeGrid
+        for (i in 0 until grid.childCount) {
+            val child = grid.getChildAt(i) ?: continue
+            if (focusFirstFocusableView(child)) return
+        }
+    }
+
+    private fun onLocalNetworkReady() {
+        viewModel.startDiscovery()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_LOCAL_NETWORK) return
+        val granted = grantResults.isNotEmpty() &&
+            grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            onLocalNetworkReady()
+        } else {
+            Toast.makeText(this, R.string.home_network_permission_denied, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val manager = binding.homeGrid.layoutManager as? GridLayoutManager
+        outState.putInt(KEY_SCROLL_POSITION, manager?.findFirstVisibleItemPosition() ?: 0)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        miniPlayerHost.onStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        miniPlayerHost.onResume()
+        viewModel.onForeground()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        resetAdultUnlockPresses()
+        lastBackPressAt = 0L
+        miniPlayerHost.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.onBackground()
+        miniPlayerHost.onStop()
+    }
+
+    override fun onDestroy() {
+        if (scrollPaused) {
+            scrollPaused = false
+            container.coverEngine.setScrollPaused(false)
+        }
+        uiScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun applyImmersiveMode() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.let { controller ->
+                controller.hide(WindowInsets.Type.systemBars())
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                )
+        }
+    }
+
+    private companion object {
+        const val REQUEST_LOCAL_NETWORK = 1001
+        const val KEY_SCROLL_POSITION = "scroll_position"
+
+        /** 列表底部连按几次下键解锁隐藏视频。 */
+        const val ADULT_UNLOCK_PRESS_COUNT = 5
+
+        /** 相邻两次点按的最大间隔，超过即重新计数。 */
+        const val ADULT_UNLOCK_PRESS_INTERVAL_MS = 1000L
+
+        /** 首页退出确认：两次返回键的最大间隔。 */
+        const val EXIT_BACK_INTERVAL_MS = 2000L
+
+        /** 离屏条目缓存数量与预取数量：配合回收池降低 6 列网格快速滚动时的创建/绑定开销。 */
+        const val ITEM_VIEW_CACHE_SIZE = 18
+        const val PREFETCH_ITEM_COUNT = 12
+    }
+}
