@@ -51,6 +51,8 @@ class MediaScanner(
         generation: Long,
         incremental: Boolean = true,
         onIndexed: (total: Int) -> Unit = {},
+        /** 有目录实际写入变化时回调累计变更数，供界面增量刷新，避免无变化的扫描触发重建。 */
+        onChanged: (changed: Int) -> Unit = {},
     ): ScanOutcome = withContext(Dispatchers.IO) {
         val syncState = deviceStore.syncState(deviceId)
         val cacheUsable = incremental &&
@@ -73,6 +75,7 @@ class MediaScanner(
             incremental = incrementalWalk,
             stats = stats,
             onIndexed = onIndexed,
+            onChanged = onChanged,
         )
         if (failed.isNotEmpty()) {
             // 服务端瞬时超时/繁忙时只重试失败目录，避免整库索引因此中断。
@@ -86,6 +89,7 @@ class MediaScanner(
                 incremental = incrementalWalk,
                 stats = stats,
                 onIndexed = onIndexed,
+                onChanged = onChanged,
             )
         }
 
@@ -124,6 +128,7 @@ class MediaScanner(
         incremental: Boolean,
         stats: ScanStats,
         onIndexed: (total: Int) -> Unit,
+        onChanged: (changed: Int) -> Unit,
     ): List<DirectoryFailure> {
         val failures = mutableListOf<DirectoryFailure>()
         var level = roots
@@ -142,6 +147,7 @@ class MediaScanner(
                                     incremental = incremental,
                                     stats = stats,
                                     onIndexed = onIndexed,
+                                    onChanged = onChanged,
                                 )
                             }
                         }
@@ -172,6 +178,7 @@ class MediaScanner(
         incremental: Boolean,
         stats: ScanStats,
         onIndexed: (total: Int) -> Unit,
+        onChanged: (changed: Int) -> Unit,
     ): List<String> {
         val entries = mutableListOf<DidlEntry>()
         collectPages(controlUrl, objectId) { page ->
@@ -191,6 +198,8 @@ class MediaScanner(
             }
             result
         }
+        val changed = stats.added.get() + stats.updated.get() + stats.removed.get()
+        if (changed > 0) onChanged(changed)
         if (!incremental) return containers.map { it.objectId }
         return containers.filter { child ->
             val cached = diff.existingChildren[child.objectId]

@@ -48,6 +48,7 @@ class HomeAdapter(
 
     private val posterPositionsById = HashMap<Long, MutableList<Int>>()
     private val posterPositionsByCacheKey = HashMap<String, MutableList<Int>>()
+    private var metaIndexComplete = true
     private var continueRowIndex = -1
 
     private var diffJob: Job? = null
@@ -236,6 +237,7 @@ class HomeAdapter(
 
     private fun applyMetaPatch(updates: Map<String, Int>) {
         if (updates.isEmpty()) return
+        ensureMetaIndex()
         val changed = ArrayList<Int>()
         updates.forEach { (cacheKey, version) ->
             posterPositionsByCacheKey[cacheKey]?.forEach { pos ->
@@ -252,12 +254,16 @@ class HomeAdapter(
     private fun rebuildIndexes() {
         posterPositionsById.clear()
         posterPositionsByCacheKey.clear()
+        metaIndexComplete = true
         continueRowIndex = -1
         items.forEachIndexed { index, item ->
             when (item) {
                 is HomeListItem.Poster -> {
                     posterPositionsById.getOrPut(item.media.id) { ArrayList(1) } += index
-                    item.request?.cacheKey?.let { key ->
+                    val key = item.request?.cacheKey
+                    if (key == null) {
+                        metaIndexComplete = false
+                    } else {
                         posterPositionsByCacheKey.getOrPut(key) { ArrayList(1) } += index
                     }
                 }
@@ -265,6 +271,22 @@ class HomeAdapter(
                 else -> Unit
             }
         }
+    }
+
+    /** 启动首屏为提速未预解析片名；首个元数据补丁到达时后台回填已预热缓存，再按需补建索引。 */
+    private fun ensureMetaIndex() {
+        if (metaIndexComplete) return
+        posterPositionsByCacheKey.clear()
+        items.forEachIndexed { index, item ->
+            if (item is HomeListItem.Poster) {
+                val key = item.request?.cacheKey
+                    ?: CoverQuery.fromTitle(item.media.title, item.media.durationMs)?.cacheKey
+                if (key != null) {
+                    posterPositionsByCacheKey.getOrPut(key) { ArrayList(1) } += index
+                }
+            }
+        }
+        metaIndexComplete = true
     }
 
     private class ContentDiff(
