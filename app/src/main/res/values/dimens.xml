@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 1080p 下约 5% 安全边距 -->
+    <dimen name="safe_margin_horizontal">96dp</dimen>
+    <dimen name="safe_margin_vertical">54dp</dimen>
+    <dimen name="home_columns">6</dimen>
+    <dimen name="poster_gap">12dp</dimen>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <declare-styleable name="RatioImageView">
+        <!-- width / height，例如海报 0.6667（2:3），横版卡片 1.7778（16:9）。 -->
+        <attr name="aspectRatio" format="float" />
+    </declare-styleable>
+</resources>

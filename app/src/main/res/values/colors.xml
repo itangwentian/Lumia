@@ -1,0 +1,9 @@
+<resources>
+    <color name="bg_deep_gray">#FF1C1C1E</color>
+    <color name="text_primary">#FFFFFFFF</color>
+    <color name="text_secondary">#FFB0B0B6</color>
+    <color name="focus_stroke">#FFFFD54F</color>
+    <color name="surface_elevated">#FF2A2A2E</color>
+    <color name="player_progress_played">#CC2E5E99</color>
+    <color name="player_progress_knob">#E6A9C7F5</color>
+</resources>
