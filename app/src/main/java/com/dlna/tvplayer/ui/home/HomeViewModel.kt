@@ -16,6 +16,7 @@ import com.dlna.tvplayer.dlna.DlnaDevice
 import com.dlna.tvplayer.library.MediaScanner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -116,6 +117,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     /** 最近一次列表刷新任务；新刷新会取消旧任务，避免较早读取的旧进度覆盖刚保存的进度。 */
     private var refreshJob: Job? = null
     private var refreshQueued = false
+    private var refreshStartedAt = 0L
     /** mediaKey → 关联 mediaId 索引，后台封面完成时 O(1) 定位对应条目。 */
     private val coverIdsByKey = HashMap<String, MutableSet<Long>>()
     /** 待合并的封面版本更新：mediaKey → 最高版本；按窗口批量提交。 */
@@ -195,6 +197,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     fun unlockAdult() {
         if (_uiState.value.adultUnlocked) return
         _uiState.value = _uiState.value.copy(adultUnlocked = true)
+        // 锁定状态下的启动快照跳过隐藏分组封面；解锁后立即补算隐藏内容的封面引用与目标。
+        refreshLibrary()
     }
 
     /** 进入媒体源浏览；未选中设备时提示。 */
@@ -459,14 +463,12 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             }
             val generation = System.currentTimeMillis()
             lastScanProgressAt = 0L
-            lastScanRefreshAt = 0L
+            // 从扫描开始计时：只有扫描实际写入变化且距离上次刷新足够久时才增量刷新。
+            lastScanRefreshAt = System.currentTimeMillis()
             _uiState.value = _uiState.value.copy(
                 scanning = ScanProgress(device.friendlyName, 0, running = true),
             )
-            val tScan = android.os.SystemClock.elapsedRealtime()
-            android.util.Log.i("StartupPerf", "scan start")
             var outcome = scanOnce(deviceId, device, generation, incremental)
-            android.util.Log.i("StartupPerf", "scan done ${android.os.SystemClock.elapsedRealtime() - tScan}ms indexed=${outcome.indexed} changed=${outcome.changed} success=${outcome.success}")
             var attempt = 1
             // 打开应用时网络或服务端可能尚未就绪，一条都读不到时稍等重试，避免扫描刚开始就中断。
             while (!outcome.success && outcome.indexed == 0 && attempt < MAX_SCAN_ATTEMPTS) {
@@ -498,22 +500,25 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         controlUrl = device.controlUrl,
         generation = generation,
         incremental = incremental,
-    ) { indexed ->
-        // 每页都会回调，节流后避免扫描期间高频刷新界面造成卡顿。
-        val now = System.currentTimeMillis()
-        if (now - lastScanProgressAt >= SCAN_PROGRESS_THROTTLE_MS) {
-            lastScanProgressAt = now
-            _uiState.update { state ->
-                state.copy(scanning = ScanProgress(device.friendlyName, indexed, running = true))
+        onIndexed = { indexed ->
+            // 每页都会回调，节流后避免扫描期间高频刷新界面造成卡顿。
+            val now = System.currentTimeMillis()
+            if (now - lastScanProgressAt >= SCAN_PROGRESS_THROTTLE_MS) {
+                lastScanProgressAt = now
+                _uiState.update { state ->
+                    state.copy(scanning = ScanProgress(device.friendlyName, indexed, running = true))
+                }
             }
-        }
-        // 扫描已写入的目录定期增量展示，首次无缓存或缓存未命中时无需等整库扫描完成才出内容。
-        if (now - lastScanRefreshAt >= SCAN_REFRESH_THROTTLE_MS) {
-            lastScanRefreshAt = now
-            android.util.Log.i("StartupPerf", "scan indexed refresh indexed=$indexed")
-            viewModelScope.launch { refreshLibrary() }
-        }
-    }
+        },
+        onChanged = { _ ->
+            // 只有扫描实际写入变化时才增量刷新首页，首次无缓存时也能在扫描期间逐步展示内容。
+            val now = System.currentTimeMillis()
+            if (now - lastScanRefreshAt >= SCAN_REFRESH_THROTTLE_MS) {
+                lastScanRefreshAt = now
+                viewModelScope.launch { refreshLibrary() }
+            }
+        },
+    )
 
     /** 设备地址变化（如 DHCP 换了 IP）或扫描失败后设备被重新确认时重新索引。 */
     private fun needsScan(device: DlnaDevice): Boolean =
@@ -522,26 +527,32 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             (lastScanFailedAt > 0 && device.lastSeenAt > lastScanFailedAt)
 
     private fun refreshLibrary() {
-        android.util.Log.i("StartupPerf", "refreshLibrary called sel=${_uiState.value.selectedDevice?.udn}")
         // 运行中再次触发只标记待刷新：IO 里的 Kotlin 循环/SQLite 查询无法被立即取消，
         // 并发跑多份快照只会争抢 CPU；改为串行执行并在结束后补跑一次最新状态。
         if (refreshJob?.isActive == true) {
-            refreshQueued = true
+            // init 与 onForeground 会在启动瞬间重复触发刷新；短时间内忽略重复请求，避免跑第二份快照。
+            if (android.os.SystemClock.elapsedRealtime() - refreshStartedAt >= REFRESH_DUPLICATE_IGNORE_MS) {
+                refreshQueued = true
+            }
             return
         }
+        refreshStartedAt = android.os.SystemClock.elapsedRealtime()
         refreshJob = viewModelScope.launch {
             try {
                 do {
                     refreshQueued = false
                     val selectedUdn = _uiState.value.selectedDevice?.udn
-                    val perfStart = android.os.SystemClock.elapsedRealtime()
-                    android.util.Log.i("StartupPerf", "refresh scheduled $perfStart sel=$selectedUdn")
-                    val snapshot = withContext(Dispatchers.IO) { buildLibrarySnapshot(selectedUdn) }
-                    if (snapshot.selectedUdn != _uiState.value.selectedDevice?.udn) {
+                    val includeHidden = _uiState.value.adultUnlocked
+                    val snapshot = withContext(Dispatchers.IO) {
+                        buildLibrarySnapshot(selectedUdn, includeHidden)
+                    }
+                    if (snapshot.selectedUdn != _uiState.value.selectedDevice?.udn ||
+                        snapshot.includeHidden != _uiState.value.adultUnlocked
+                    ) {
                         refreshQueued = true
                         continue
                     }
-                    applyLibrarySnapshot(snapshot, perfStart)
+                    applyLibrarySnapshot(snapshot)
                 } while (refreshQueued)
             } finally {
                 refreshJob = null
@@ -549,8 +560,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun applyLibrarySnapshot(snapshot: LibrarySnapshot, perfStart: Long) {
-            android.util.Log.i("StartupPerf", "snapshot done ${android.os.SystemClock.elapsedRealtime() - perfStart}ms all=${snapshot.allVideos.size} displayed=${snapshot.displayedVideos.size}")
+    private fun applyLibrarySnapshot(snapshot: LibrarySnapshot) {
             val current = _uiState.value
             // 后台刚提交的新版本可能比快照更新，合并时保留较高版本，避免旧快照覆盖版本令牌。
             val mergedCovers = snapshot.covers.mapValues { (id, ref) ->
@@ -584,7 +594,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 if (changedCovers.isNotEmpty()) {
                     _patches.tryEmit(HomeListPatch.Covers(changedCovers))
                 }
-                android.util.Log.i("StartupPerf", "state emitted ${android.os.SystemClock.elapsedRealtime() - perfStart}ms")
             }
             coverTargets.clear()
             coverTargets.putAll(snapshot.targets)
@@ -605,51 +614,53 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 enqueued++
                 container.coverEngine.enqueueAuto(target, priority)
             }
-            android.util.Log.i("StartupPerf", "enqueue done ${android.os.SystemClock.elapsedRealtime() - perfStart}ms enqueued=$enqueued autoQueue=${snapshot.autoQueue.size}")
             scheduleMetadataBackfill(snapshot.displayedVideos)
     }
 
     /** 在 IO 线程构建列表快照：解析每个视频的封面 mediaKey/版本，并收集需自动获取的缺失封面。 */
-    private fun buildLibrarySnapshot(selectedUdn: String?): LibrarySnapshot {
-        val tq0 = android.os.SystemClock.elapsedRealtime()
+    private suspend fun buildLibrarySnapshot(
+        selectedUdn: String?,
+        includeHidden: Boolean,
+    ): LibrarySnapshot = coroutineScope {
+        // 封面索引全表读取与媒体查询互不依赖，提前并行发起，等待时重叠网络/查询耗时。
+        val coverSnapshotAsync = async(Dispatchers.IO) { container.coverStore.snapshot() }
         val devices = container.deviceStore.all()
         val devicesById = devices.associateBy { it.id }
         val selectedDeviceId = selectedUdn?.let { udn -> devices.firstOrNull { it.udn == udn }?.id }
-        val tq1 = android.os.SystemClock.elapsedRealtime()
         val continueItems = container.mediaStore.continueWatching()
-        val tq2 = android.os.SystemClock.elapsedRealtime()
-        val all = container.mediaStore.recentVideos(selectedDeviceId)
-        val tq3 = android.os.SystemClock.elapsedRealtime()
-        val titles = container.mediaStore.directoryTitles(selectedDeviceId)
-        val tq4 = android.os.SystemClock.elapsedRealtime()
-        val parents = container.mediaStore.directoryParents(selectedDeviceId)
-        val tq5 = android.os.SystemClock.elapsedRealtime()
-        android.util.Log.i("StartupPerf", "queries devices=${tq1 - tq0} continue=${tq2 - tq1} videos=${tq3 - tq2} titles=${tq4 - tq3} parents=${tq5 - tq4}")
+        val candidates = container.mediaStore.videoCandidates(selectedDeviceId)
+        val (titles, parents) = container.mediaStore.directoryMaps(selectedDeviceId)
         val dirCache = HashMap<Long, Pair<Map<String, String>, Map<String, String>>>()
         if (selectedDeviceId != null) dirCache[selectedDeviceId] = titles to parents
         fun dirsFor(deviceId: Long): Pair<Map<String, String>, Map<String, String>> =
-            dirCache.getOrPut(deviceId) {
-                container.mediaStore.directoryTitles(deviceId) to
-                    container.mediaStore.directoryParents(deviceId)
-            }
+            dirCache.getOrPut(deviceId) { container.mediaStore.directoryMaps(deviceId) }
 
         // 只对首页实际展示的影片解析封面与队列，聚合目录副本/非视频条目不参与。
-        val tFilter = android.os.SystemClock.elapsedRealtime()
-        val displayed = HomeListBuilder.homeVideos(all, titles, parents)
-        android.util.Log.i("StartupPerf", "filter ${android.os.SystemClock.elapsedRealtime() - tFilter}ms")
+        val displayedCandidates = HomeListBuilder.displayedVideoCandidates(candidates, titles, parents)
+        val displayed = container.mediaStore.recentVideosByIds(displayedCandidates.map { it.id })
         // 一次性批量读取封面索引与失败记录，后续解析全部走内存，消除逐条 SQLite 查询的 N+1。
-        val tCover = android.os.SystemClock.elapsedRealtime()
-        val coverSnapshot = container.coverStore.snapshot()
-        android.util.Log.i("StartupPerf", "cover snapshot ${android.os.SystemClock.elapsedRealtime() - tCover}ms")
+        val coverSnapshot = coverSnapshotAsync.await()
         val targets = HashMap<Long, Pair<String, CoverTarget>>()
         val covers = HashMap<Long, MediaCoverRef>()
         val autoQueue = ArrayList<Pair<CoverTarget, Long>>()
         val seen = HashSet<Long>()
+        val dirPathCache = HashMap<String, String?>()
         fun consider(media: StoredMedia, priority: Long, autoEligible: Boolean = true) {
             if (!seen.add(media.id)) return
             val device = devicesById[media.deviceId] ?: return
             val (deviceTitles, deviceParents) = dirsFor(media.deviceId)
-            val identity = CoverTargets.identityOf(media, device.udn, deviceTitles, deviceParents) ?: return
+            if (!includeHidden &&
+                HomeListBuilder.isInHiddenDirectory(media.deviceId, media.parentId, deviceTitles, deviceParents)
+            ) {
+                return
+            }
+            val identity = CoverTargets.identityOf(
+                media,
+                device.udn,
+                deviceTitles,
+                deviceParents,
+                dirPathCache,
+            ) ?: return
             val mediaKey = coverSnapshot.resolveMediaKey(identity)
             val target = CoverTargets.targetOf(media, identity, mediaKey, device.controlUrl)
             targets[media.id] = mediaKey to target
@@ -670,11 +681,20 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 autoEligible = index < MAX_AUTO_QUEUE_PER_REFRESH,
             )
         }
-        return LibrarySnapshot(
+        val visibleDisplayed = if (includeHidden) {
+            displayed
+        } else {
+            displayed.filterNot {
+                HomeListBuilder.isInHiddenDirectory(it.deviceId, it.parentId, titles, parents)
+            }
+        }
+        LibrarySnapshot(
             selectedUdn = selectedUdn,
+            includeHidden = includeHidden,
             continueWatching = continueItems,
-            allVideos = all,
-            displayedVideos = displayed,
+            // 首页列表装配只需最终展示的影片，避免后续再次过滤上千条重复/虚拟目录副本。
+            allVideos = displayed,
+            displayedVideos = visibleDisplayed,
             directoryTitles = titles,
             directoryParents = parents,
             covers = covers,
@@ -691,6 +711,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private data class LibrarySnapshot(
         val selectedUdn: String?,
+        val includeHidden: Boolean,
         val continueWatching: List<ContinueItem>,
         val allVideos: List<StoredMedia>,
         val displayedVideos: List<StoredMedia>,
@@ -709,6 +730,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         const val SCAN_PROGRESS_THROTTLE_MS = 500L
         /** 扫描期间增量刷新首页的节流间隔。 */
         const val SCAN_REFRESH_THROTTLE_MS = 1_500L
+        /** 启动瞬间 init/onForeground 重复触发刷新的忽略窗口。 */
+        const val REFRESH_DUPLICATE_IGNORE_MS = 500L
         /** 单次刷新最多自动入队的封面数；其余由卡片可见时按可见优先级触达。 */
         const val MAX_AUTO_QUEUE_PER_REFRESH = 36
         /** 同一 mediaKey 的自动入队最小间隔，避免扫描刷新期间重复查询排队中的条目。 */

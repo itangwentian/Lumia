@@ -554,7 +554,6 @@ class MainActivity : ComponentActivity() {
         binding.homeStatus.isFocusable = state.devices.size > 1
         binding.homeStatus.isClickable = state.devices.size > 1
         if (!shouldRebuildList(state)) return
-        android.util.Log.i("StartupPerf", "render rebuild all=${state.allVideos.size} continue=${state.continueWatching.size}")
         renderedState = state
         // 海量列表的索引/分组装配放到后台线程，避免主线程卡顿；被更新的装配取消时丢弃旧结果。
         buildGeneration++
@@ -562,19 +561,15 @@ class MainActivity : ComponentActivity() {
         buildingList = true
         listBuildJob?.cancel()
         listBuildJob = uiScope.launch {
-            val tBuild = android.os.SystemClock.elapsedRealtime()
             val built = withContext(Dispatchers.Default) { HomeListBuilder.buildDetailed(state) }
             val items = built.items
-            android.util.Log.i("StartupPerf", "list build ${android.os.SystemClock.elapsedRealtime() - tBuild}ms items=${items.size}")
             if (generation != buildGeneration) return@launch
             hiddenContentLocked = built.hasLockedHiddenGroup
             if (!hiddenContentLocked) resetAdultUnlockPresses()
             buildingList = false
             val queuedPatches = pendingPatches.toList()
             pendingPatches.clear()
-            val tSubmit = android.os.SystemClock.elapsedRealtime()
             homeAdapter.submitList(items) {
-                android.util.Log.i("StartupPerf", "list applied ${android.os.SystemClock.elapsedRealtime() - tSubmit}ms")
                 if (pendingScrollToUnlocked) {
                     pendingScrollToUnlocked = false
                     val unlockedIndex = homeAdapter.currentList
@@ -609,11 +604,15 @@ class MainActivity : ComponentActivity() {
         if (previous.directoryTitles !== state.directoryTitles) return true
         if (previous.directoryParents !== state.directoryParents) return true
         if (previous.devices != state.devices) return true
-        if (previous.discovery != state.discovery) return true
-        // 列表为空时首页只显示一条说明行，其文案随扫描/查找状态变化，需要跟着更新。
-        return homeAdapter.currentList.none {
-            it is HomeListItem.Poster || it is HomeListItem.ContinueRow
+        if (previous.discovery != state.discovery && state.allVideos.isEmpty()) return true
+        // 列表为空时首页只显示一条说明行，其文案随扫描进度变化；已有影片快照后扫描进度不再重建列表，
+        // 封面/元数据版本更新走局部补丁。
+        if (previous.scanning != state.scanning) {
+            return state.allVideos.isEmpty() && homeAdapter.currentList.none {
+                it is HomeListItem.Poster || it is HomeListItem.ContinueRow
+            }
         }
+        return false
     }
 
     /** TV 焦点初始落在首个可聚焦条目（优先继续观看卡片），已有焦点时不抢焦点。 */

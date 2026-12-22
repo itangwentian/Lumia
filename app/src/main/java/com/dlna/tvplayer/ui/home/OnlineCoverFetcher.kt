@@ -44,22 +44,20 @@ object CoverQuery {
 
     private const val CACHE_LIMIT = 2048
 
+    private class CachedRequest(val value: CoverRequest?)
+
     /** 片名解析涉及 Unicode 规范化与正则，结果按原始片名+时长缓存，避免列表装配/元数据回填/刷新重复解析。 */
-    private val cache = object : LinkedHashMap<String, CoverRequest?>(256, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CoverRequest?>?): Boolean =
-            size > CACHE_LIMIT
-    }
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, CachedRequest>()
 
     fun fromTitle(raw: String?, durationMs: Long? = null): CoverRequest? {
         val title = raw?.trim().orEmpty()
         if (title.isEmpty()) return null
         val cacheKey = "$title\u0000${durationMs ?: -1L}"
-        synchronized(cache) {
-            if (cache.containsKey(cacheKey)) return cache[cacheKey]
-            val request = parseTitle(title, durationMs)
-            cache[cacheKey] = request
-            return request
-        }
+        cache[cacheKey]?.let { return it.value }
+        val request = parseTitle(title, durationMs)
+        if (cache.size >= CACHE_LIMIT) cache.clear()
+        cache[cacheKey] = CachedRequest(request)
+        return request
     }
 
     private fun parseTitle(title: String, durationMs: Long?): CoverRequest? {

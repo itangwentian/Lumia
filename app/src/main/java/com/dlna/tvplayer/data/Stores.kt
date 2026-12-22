@@ -19,6 +19,17 @@ data class StoredDevice(
     val lastSeenAt: Long,
 )
 
+/** 首页筛选阶段只需的轻量视频行字段，避免为被去重/虚拟目录丢弃的条目解码整行。 */
+data class VideoCandidate(
+    val id: Long,
+    val deviceId: Long,
+    val parentId: String,
+    val resourceUrl: String?,
+    val upnpClass: String?,
+    val date: String?,
+    val title: String,
+)
+
 data class StoredMedia(
     val id: Long,
     val deviceId: Long,
@@ -410,17 +421,23 @@ class MediaStore(private val db: SQLiteDatabase) {
             FROM ${MediaSchema.TABLE_WATCH} w
             JOIN ${MediaSchema.TABLE_MEDIA} m ON m.id = (
                 SELECT MIN(c.id) FROM ${MediaSchema.TABLE_MEDIA} c
-                WHERE CASE
-                    WHEN w.resource_url IS NOT NULL AND w.resource_url != ''
-                        THEN c.resource_url = w.resource_url
-                    ELSE c.id = w.media_id
-                END
+                WHERE c.resource_url = w.resource_url
             )
-            WHERE w.position_ms >= 30000
+            WHERE w.resource_url IS NOT NULL AND w.resource_url != ''
+              AND w.position_ms >= 30000
               AND w.duration_ms > 0
               AND w.position_ms * 100 / w.duration_ms < 95
               AND m.is_container = 0
-            ORDER BY w.updated_at DESC
+            UNION ALL
+            SELECT ${COLUMNS.joinToString(",") { "m.$it" }}, w.position_ms, w.duration_ms, w.updated_at
+            FROM ${MediaSchema.TABLE_WATCH} w
+            JOIN ${MediaSchema.TABLE_MEDIA} m ON m.id = w.media_id
+            WHERE (w.resource_url IS NULL OR w.resource_url = '')
+              AND w.position_ms >= 30000
+              AND w.duration_ms > 0
+              AND w.position_ms * 100 / w.duration_ms < 95
+              AND m.is_container = 0
+            ORDER BY updated_at DESC
             LIMIT ?
             """.trimIndent(),
             arrayOf(limit.toString()),
@@ -436,6 +453,69 @@ class MediaStore(private val db: SQLiteDatabase) {
                 }
             }
         }
+
+    /** 轻量视频候选行：排序与 [recentVideos] 一致，供首页先做目录过滤与去重，再按需加载展示影片的完整字段。 */
+    fun videoCandidates(deviceId: Long? = null): List<VideoCandidate> {
+        val selection = buildString {
+            append("is_container = 0")
+            if (deviceId != null) append(" AND device_id = $deviceId")
+        }
+        val rows = db.query(
+            MediaSchema.TABLE_MEDIA,
+            arrayOf("id", "device_id", "parent_id", "resource_url", "upnp_class", "date", "title"),
+            selection,
+            null,
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        VideoCandidate(
+                            id = cursor.getLong(0),
+                            deviceId = cursor.getLong(1),
+                            parentId = cursor.getString(2),
+                            resourceUrl = cursor.getString(3),
+                            upnpClass = cursor.getString(4),
+                            date = cursor.getString(5),
+                            title = cursor.getString(6),
+                        )
+                    )
+                }
+            }
+        }
+        // 排序放到内存完成，避免 SQLite 在慢速电视存储上建临时 B-Tree；规则与 SQL 版本一致。
+        return rows.sortedWith(
+            compareBy<VideoCandidate> { it.date == null }
+                .thenByDescending { it.date ?: "" }
+                .thenBy { it.title }
+        )
+    }
+
+    /** 按 [ids] 的顺序加载完整媒体行，供首页只读取最终展示的影片。 */
+    fun recentVideosByIds(ids: List<Long>): List<StoredMedia> {
+        if (ids.isEmpty()) return emptyList()
+        val byId = HashMap<Long, StoredMedia>(ids.size * 2)
+        ids.chunked(500).forEach { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            db.query(
+                MediaSchema.TABLE_MEDIA,
+                COLUMNS,
+                "id IN ($placeholders)",
+                chunk.map { it.toString() }.toTypedArray(),
+                null,
+                null,
+                null,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val media = cursor.toMedia()
+                    byId[media.id] = media
+                }
+            }
+        }
+        return ids.mapNotNull { byId[it] }
+    }
 
     /** 按服务端日期倒序（缺失日期按标题）列出视频，供首页按目录分组使用；[limit] 为 null 时返回全部。 */
     fun recentVideos(deviceId: Long? = null, limit: Int? = null): List<StoredMedia> {
@@ -457,6 +537,32 @@ class MediaStore(private val db: SQLiteDatabase) {
                 while (cursor.moveToNext()) add(cursor.toMedia())
             }
         }
+    }
+
+    /** 一次查询同时返回目录标题与父级映射，避免启动时对容器表做两次全表扫描。 */
+    fun directoryMaps(deviceId: Long? = null): Pair<Map<String, String>, Map<String, String>> {
+        val selection = buildString {
+            append("is_container = 1")
+            if (deviceId != null) append(" AND device_id = $deviceId")
+        }
+        val titles = HashMap<String, String>()
+        val parents = HashMap<String, String>()
+        db.query(
+            MediaSchema.TABLE_MEDIA,
+            arrayOf("device_id", "object_id", "title", "parent_id"),
+            selection,
+            null,
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val key = directoryKey(cursor.getLong(0), cursor.getString(1))
+                titles[key] = cursor.getString(2) ?: ""
+                parents[key] = directoryKey(cursor.getLong(0), cursor.getString(3) ?: "")
+            }
+        }
+        return titles to parents
     }
 
     /** 目录标题映射：key 为 [directoryKey]（设备 + 父容器 objectId），用于首页按目录分组。 */

@@ -16,13 +16,14 @@ object CoverTargets {
         deviceUdn: String?,
         directoryTitles: Map<String, String>,
         directoryParents: Map<String, String>,
+        dirPathCache: MutableMap<String, String?>? = null,
     ): CoverIdentity? {
         val udn = deviceUdn?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val objectId = media.objectId.trim().takeIf { it.isNotEmpty() } ?: return null
         return CoverIdentity(
             deviceUdn = udn,
             objectId = objectId,
-            dirPath = dirPathOf(media, directoryTitles, directoryParents),
+            dirPath = dirPathOf(media, directoryTitles, directoryParents, dirPathCache),
             fileName = media.title.trim().takeIf { it.isNotEmpty() },
             sizeBytes = media.sizeBytes?.takeIf { it > 0L },
             durationMs = media.durationMs?.takeIf { it > 0L },
@@ -34,21 +35,28 @@ object CoverTargets {
         media: StoredMedia,
         directoryTitles: Map<String, String>,
         directoryParents: Map<String, String>,
+        dirPathCache: MutableMap<String, String?>? = null,
     ): String? {
         val parentId = media.parentId.trim()
         if (parentId.isEmpty()) return null
         if (parentId == ROOT_PARENT_ID) return "/"
+        val cacheKey = directoryKey(media.deviceId, parentId)
+        if (dirPathCache != null && cacheKey in dirPathCache) return dirPathCache[cacheKey]
         val segments = ArrayList<String>()
         var current: String? = parentId
         val visited = HashSet<String>()
+        var result: String? = null
         while (!current.isNullOrBlank() && current != ROOT_PARENT_ID && visited.add(current)) {
             val key = directoryKey(media.deviceId, current)
-            val title = directoryTitles[key]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val title = directoryTitles[key]?.trim()?.takeIf { it.isNotEmpty() } ?: break
             segments += title
             current = directoryParents[key]?.trim()?.takeIf { it.isNotEmpty() }
         }
-        if (segments.isEmpty()) return null
-        return "/" + segments.asReversed().joinToString("/")
+        if (segments.isNotEmpty()) {
+            result = "/" + segments.asReversed().joinToString("/")
+        }
+        dirPathCache?.put(cacheKey, result)
+        return result
     }
 
     fun targetOf(

@@ -102,7 +102,13 @@ object HomeListBuilder {
             .forEach { group ->
                 items += HomeListItem.Header(group.key, group.title, hidden = group.hidden)
                 items += group.videos.map {
-                    val request = CoverQuery.fromTitle(it.title, it.durationMs)
+                    // 冷启动元数据版本为空时无需解析全部片名；首屏先出卡片，后台回填会预热片名缓存，
+                    // 后续元数据补丁按需懒建索引即可命中缓存。
+                    val request = if (state.metaVersions.isEmpty()) {
+                        null
+                    } else {
+                        CoverQuery.fromTitle(it.title, it.durationMs)
+                    }
                     HomeListItem.Poster(it, metaVersion(state, request), state.covers[it.id], request)
                 }
             }
@@ -137,14 +143,26 @@ object HomeListBuilder {
 
     /** 某个影片所属目录或其任一级上级目录命中隐藏分组名。 */
     private fun isInHiddenDirectory(state: HomeUiState, media: StoredMedia): Boolean =
-        isHiddenDirectoryKey(state, directoryKey(media.deviceId, media.parentId))
+        isHiddenDirectoryKey(state.directoryTitles, state.directoryParents, directoryKey(media.deviceId, media.parentId))
 
-    private fun isHiddenDirectoryKey(state: HomeUiState, key: String): Boolean {
+    /** 判断某个影片是否位于隐藏分组；供启动快照跳过隐藏内容的封面解析与元数据回填。 */
+    fun isInHiddenDirectory(
+        deviceId: Long,
+        parentId: String,
+        directoryTitles: Map<String, String>,
+        directoryParents: Map<String, String>,
+    ): Boolean = isHiddenDirectoryKey(directoryTitles, directoryParents, directoryKey(deviceId, parentId))
+
+    private fun isHiddenDirectoryKey(
+        directoryTitles: Map<String, String>,
+        directoryParents: Map<String, String>,
+        key: String,
+    ): Boolean {
         var current: String? = key
         val visited = mutableSetOf<String>()
         while (current != null && visited.add(current)) {
-            if (isHiddenDirectoryTitle(state.directoryTitles[current])) return true
-            current = state.directoryParents[current]?.takeIf { it != current }
+            if (isHiddenDirectoryTitle(directoryTitles[current])) return true
+            current = directoryParents[current]?.takeIf { it != current }
         }
         return false
     }
@@ -191,7 +209,9 @@ object HomeListBuilder {
                 if (count == 0 || count > SMALL_GROUP_MAX_VIDEOS) return@forEach
                 val parent = chainOf(key).getOrNull(1) ?: return@forEach
                 // 成人隐藏目录不能并入普通目录，避免隐藏内容混入可见分组。
-                if (isHiddenDirectoryKey(state, key) && !isHiddenDirectoryKey(state, parent)) {
+                if (isHiddenDirectoryKey(state.directoryTitles, state.directoryParents, key) &&
+                    !isHiddenDirectoryKey(state.directoryTitles, state.directoryParents, parent)
+                ) {
                     return@forEach
                 }
                 // 父链存在环时父目录可能已被处理，跳过合并避免形成归并环。
@@ -220,7 +240,7 @@ object HomeListBuilder {
                 key = "header-dir-$key",
                 title = directoryGroupTitle(state, key),
                 videos = videos,
-                hidden = isHiddenDirectoryKey(state, key),
+                hidden = isHiddenDirectoryKey(state.directoryTitles, state.directoryParents, key),
             )
         }.sortedBy { it.hidden }
     }
@@ -255,8 +275,44 @@ object HomeListBuilder {
         allVideos: List<StoredMedia>,
         directoryTitles: Map<String, String>,
         directoryParents: Map<String, String>,
-    ): List<StoredMedia> {
-        val chosen = LinkedHashMap<String, StoredMedia>()
+    ): List<StoredMedia> = selectDisplayed(
+        allVideos,
+        directoryTitles,
+        directoryParents,
+        idOf = { it.id },
+        deviceIdOf = { it.deviceId },
+        parentIdOf = { it.parentId },
+        resourceUrlOf = { it.resourceUrl },
+        upnpClassOf = { it.upnpClass },
+    )
+
+    /** 与 [homeVideos] 相同的筛选规则，用于轻量候选行先行去重，再只加载最终展示影片的完整字段。 */
+    fun displayedVideoCandidates(
+        candidates: List<com.dlna.tvplayer.data.VideoCandidate>,
+        directoryTitles: Map<String, String>,
+        directoryParents: Map<String, String>,
+    ): List<com.dlna.tvplayer.data.VideoCandidate> = selectDisplayed(
+        candidates,
+        directoryTitles,
+        directoryParents,
+        idOf = { it.id },
+        deviceIdOf = { it.deviceId },
+        parentIdOf = { it.parentId },
+        resourceUrlOf = { it.resourceUrl },
+        upnpClassOf = { it.upnpClass },
+    )
+
+    private fun <T> selectDisplayed(
+        allVideos: List<T>,
+        directoryTitles: Map<String, String>,
+        directoryParents: Map<String, String>,
+        idOf: (T) -> Long,
+        deviceIdOf: (T) -> Long,
+        parentIdOf: (T) -> String,
+        resourceUrlOf: (T) -> String?,
+        upnpClassOf: (T) -> String?,
+    ): List<T> {
+        val chosen = LinkedHashMap<String, T>()
         // 同一目录会在上千条媒体行中反复出现，目录是否虚拟、层级深度按目录 key 缓存。
         val virtualCache = HashMap<String, Boolean>()
         val depthCache = HashMap<String, Int>()
@@ -265,15 +321,15 @@ object HomeListBuilder {
         fun depth(key: String): Int =
             depthCache.getOrPut(key) { directoryDepth(directoryParents, key) }
         allVideos.forEach { media ->
-            if (!isVideoMedia(media)) return@forEach
-            val key = directoryKey(media.deviceId, media.parentId)
+            if (!isVideoMedia(upnpClassOf(media))) return@forEach
+            val key = directoryKey(deviceIdOf(media), parentIdOf(media))
             if (isVirtual(key)) return@forEach
-            val dedupeKey = media.resourceUrl?.takeIf { it.isNotBlank() } ?: "id:${media.id}"
+            val dedupeKey = resourceUrlOf(media)?.takeIf { it.isNotBlank() } ?: "id:${idOf(media)}"
             val existing = chosen[dedupeKey]
             if (existing == null) {
                 chosen[dedupeKey] = media
             } else {
-                val currentKey = directoryKey(existing.deviceId, existing.parentId)
+                val currentKey = directoryKey(deviceIdOf(existing), parentIdOf(existing))
                 val candidateHasTitle = directoryTitles[key]?.isNotBlank() == true
                 val currentHasTitle = directoryTitles[currentKey]?.isNotBlank() == true
                 val better = when {
@@ -290,9 +346,9 @@ object HomeListBuilder {
         return chosen.values.toList()
     }
 
-    private fun isVideoMedia(media: StoredMedia): Boolean {
-        val upnpClass = media.upnpClass?.trim()?.lowercase() ?: return true
-        return upnpClass.isEmpty() || upnpClass.contains("video")
+    private fun isVideoMedia(upnpClass: String?): Boolean {
+        val normalized = upnpClass?.trim()?.lowercase() ?: return true
+        return normalized.isEmpty() || normalized.contains("video")
     }
 
     private fun isInVirtualDirectory(
