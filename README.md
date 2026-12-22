@@ -1,17 +1,25 @@
 # CineNest · 影巢
 
-> 面向客厅的 Android TV 局域网影音播放器：自动发现 DLNA 媒体库，提供海报墙与断点续播，并支持在线字幕搜索。
+> 面向客厅的 Android TV 局域网影音播放器：自动发现 DLNA 媒体库，提供海报墙、断点续播、边看边逛的小窗播放，以及在线字幕搜索。
 
 [![Platform](https://img.shields.io/badge/Android-5.1%2B-3DDC84?logo=android&logoColor=white)](https://developer.android.com/)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.1-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Player](https://img.shields.io/badge/Player-LibVLC%203.7.8-FF8800)](https://www.videolan.org/vlc/libvlc.html)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-CineNest（应用内显示名「局域网影音」）是一个为 Android TV 与电视盒子打造的 DLNA/DMP 播放客户端。无需账号、无需云端、无需转码：连接家里的 NAS 或电脑媒体服务器后，应用会自动发现并索引影片，以海报墙呈现，支持 LibVLC 全屏播放、多音轨与字幕轨道、断点续播，以及基于片名与季集的在线字幕模糊搜索。全流程只需普通五向遥控器即可操作。
+CineNest（应用内显示名「局域网影音」）是一个为 Android TV 与电视盒子打造的 DLNA/DMP 播放客户端。无需账号、无需云端、无需转码：连接家里的 NAS 或电脑媒体服务器后，应用会自动发现并索引影片，以海报墙呈现，支持 LibVLC 全屏播放、多音轨与字幕轨道、断点续播，以及基于片名与季集的在线字幕模糊搜索。
+
+**边看边逛的小窗播放**是它最顺手的设计之一：全屏播放时按返回键，影片立刻收进右下角 16:9 小窗继续播放，不中断、不重载，你可以同时回到首页翻海报墙、浏览媒体源目录或调整设置；小窗不抢焦点、不拦截遥控器按键，再次打开同一影片即可无缝回到全屏。全流程只需普通五向遥控器即可操作。
 
 ![CineNest 首页海报墙](docs/images/home.png)
 
 ## 特性
+
+### 小窗播放
+
+- 全屏播放按返回键即切换为右下角 16:9 小窗并收起播放页，视频继续播放，不释放解码器、不重新加载媒体，只重新挂载视频输出。
+- 小窗不可聚焦、不消费按键，浏览首页海报墙、媒体源目录、详情页与设置时互不干扰；再次打开同一影片，保持当前进度无缝回到全屏。
+- 小窗内暂停或应用退到后台时保存进度并释放解码与视频输出资源，回到前台不自动恢复小窗。
 
 ### 局域网发现与索引
 
@@ -33,7 +41,7 @@ CineNest（应用内显示名「局域网影音」）是一个为 Android TV 与
 - 支持 MP4、MKV、MOV、AVI、TS、M2TS、WebM 等封装，多音轨（AAC、MP3、AC-3、E-AC-3、DTS、FLAC 等）与内嵌/外挂字幕（SRT、ASS、SSA、WebVTT、内嵌 PGS 等）。
 - 左右键单击 ±10 秒，长按逐级加速（×2 → ×4 → ×8 → ×16）并实时预览画面，松开提交最终跳转。
 - 进度每 15 秒及暂停、退出、切后台时保存；不足 30 秒不进入续播，达到 95% 视为看完；不可跳转的资源会禁用进度调整并提示原因。
-- 同目录播放列表、小窗播放、播放信息与诊断页，以及「画面 · 色彩输出」面板（自动、原生输出、强制 SDR、HDR10 兼容模式、杜比视界兼容模式）。
+- 同目录播放列表、播放信息与诊断页，以及「画面 · 色彩输出」面板（自动、原生输出、强制 SDR、HDR10 兼容模式、杜比视界兼容模式）。
 
 ### 在线字幕（OpenSubtitles）
 
