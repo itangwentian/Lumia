@@ -2,6 +2,7 @@ package com.dlna.tvplayer.subtitle
 
 import android.content.Context
 import com.dlna.tvplayer.data.SubtitleBinding
+import com.dlna.tvplayer.data.SubtitleMediaKey
 import com.dlna.tvplayer.data.SubtitleStore
 import com.dlna.tvplayer.settings.AppSettings
 import kotlinx.coroutines.Dispatchers
@@ -10,6 +11,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 
 sealed interface SubtitleSearchResult {
     data class Success(
@@ -40,6 +42,7 @@ class SubtitleRepository(
     private val subtitleStore: SubtitleStore,
     private val settings: AppSettings,
     private val providerFactory: (String) -> SubtitleProvider = { OpenSubtitlesClient(it) },
+    private val mediaKeyResolver: (Long) -> String = { "id:$it" },
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
 
@@ -54,7 +57,7 @@ class SubtitleRepository(
             size > MAX_PENDING_PACKS
     }
 
-    fun existingBinding(mediaId: Long): SubtitleBinding? = subtitleStore.find(mediaId)
+    fun existingBinding(mediaId: Long): SubtitleBinding? = subtitleStore.find(mediaId, resourceUrlOf(mediaId))
 
     /** 结构化检索：按主查询、去年份、别名顺序最多发起 3 次请求（任务 6.4）。 */
     suspend fun search(media: MediaQuery): SubtitleSearchResult = withContext(Dispatchers.IO) {
@@ -133,7 +136,8 @@ class SubtitleRepository(
                 }
 
                 val normalized = SubtitleEncoding.normalizeToUtf8(picked.bytes)
-                val target = File(directoryFor(mediaId), safeFileName(candidate.fileName ?: picked.fileName))
+                val mediaKey = mediaKeyResolver(mediaId)
+                val target = File(directoryFor(mediaKey), safeFileName(candidate.fileName ?: picked.fileName))
                 if (!SubtitleFileWriter.validate(normalized.first, target.name)) {
                     return@withContext SubtitleDownloadResult.Failure("字幕内容无效或时间轴损坏")
                 }
@@ -142,6 +146,7 @@ class SubtitleRepository(
                 }
 
                 val binding = SubtitleBinding(
+                    mediaKey = mediaKey,
                     mediaId = mediaId,
                     provider = provider.id,
                     subtitleFileId = candidate.fileId,
@@ -160,7 +165,9 @@ class SubtitleRepository(
 
     /** 删除某影片已下载的字幕文件（绑定表由字幕关闭逻辑处理）。 */
     fun clearFiles(mediaId: Long) {
-        directoryFor(mediaId).listFiles()?.forEach { it.delete() }
+        directoryFor(mediaKeyResolver(mediaId)).listFiles()?.forEach { it.delete() }
+        // 兼容旧版按媒体 ID 命名的目录。
+        File(appContext.filesDir, "$SUBTITLE_DIR/$mediaId").listFiles()?.forEach { it.delete() }
     }
 
     /**
@@ -168,13 +175,20 @@ class SubtitleRepository(
      * 当前正在播放影片的字幕目录不参与清理。
      */
     suspend fun pruneCache(currentMediaId: Long? = null) = withContext(Dispatchers.IO) {
+        val protectedNames = buildSet {
+            currentMediaId?.let {
+                add(keyDirectoryName(mediaKeyResolver(it)))
+                // 兼容旧版按媒体 ID 命名的目录。
+                add(it.toString())
+            }
+        }
         val root = File(appContext.filesDir, SUBTITLE_DIR)
         val directories = root.listFiles()?.filter { it.isDirectory } ?: return@withContext
         val allFiles = directories.flatMap { it.listFiles()?.toList().orEmpty() }.filter { it.isFile }
         var total = allFiles.sumOf { it.length() }
         if (total <= CACHE_LIMIT_BYTES) return@withContext
         val removable = allFiles
-            .filter { it.parentFile?.name != currentMediaId?.toString() }
+            .filter { it.parentFile?.name !in protectedNames }
             .sortedBy { it.lastModified() }
         for (file in removable) {
             if (total <= CACHE_LIMIT_BYTES) break
@@ -208,8 +222,17 @@ class SubtitleRepository(
         return if (key.isNotBlank()) providerFactory(key) else null
     }
 
-    private fun directoryFor(mediaId: Long): File =
-        File(appContext.filesDir, "$SUBTITLE_DIR/$mediaId").apply { mkdirs() }
+    private fun resourceUrlOf(mediaId: Long): String? =
+        SubtitleMediaKey.resourceUrlOf(mediaKeyResolver(mediaId))
+
+    /** 目录按稳定媒体键的哈希命名，媒体库重扫重建 media_id 后仍命中同一份已下载字幕。 */
+    private fun directoryFor(mediaKey: String): File =
+        File(appContext.filesDir, "$SUBTITLE_DIR/${keyDirectoryName(mediaKey)}").apply { mkdirs() }
+
+    private fun keyDirectoryName(mediaKey: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(mediaKey.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     private fun safeFileName(raw: String): String {
         val cleaned = raw.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]"), "_")

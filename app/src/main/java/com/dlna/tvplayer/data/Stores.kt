@@ -791,7 +791,17 @@ class WatchStore(private val db: SQLiteDatabase) {
     }
 }
 
+/** 字幕绑定的稳定媒体键：优先资源地址，缺失时退回媒体行 ID。 */
+object SubtitleMediaKey {
+    fun of(mediaId: Long, resourceUrl: String?): String =
+        resourceUrl?.takeIf { it.isNotBlank() }?.let { "url:$it" } ?: "id:$mediaId"
+
+    fun resourceUrlOf(mediaKey: String): String? =
+        if (mediaKey.startsWith("url:")) mediaKey.removePrefix("url:") else null
+}
+
 data class SubtitleBinding(
+    val mediaKey: String,
     val mediaId: Long,
     val provider: String,
     val subtitleFileId: String,
@@ -806,26 +816,76 @@ data class SubtitleBinding(
 class SubtitleStore(private val db: SQLiteDatabase) {
 
     fun save(binding: SubtitleBinding) {
-        val values = ContentValues().apply {
-            put("media_id", binding.mediaId)
-            put("provider", binding.provider)
-            put("subtitle_file_id", binding.subtitleFileId)
-            put("language", binding.language)
-            put("display_name", binding.displayName)
-            put("storage_path", binding.storagePath)
-            put("offset_ms", binding.offsetMs)
-            put("enabled", if (binding.enabled) 1 else 0)
-            put("updated_at", binding.updatedAt)
+        db.beginTransaction()
+        try {
+            // 同一媒体行重建后键可能变化：清理旧键记录，避免同一影片残留多条绑定。
+            db.delete(
+                MediaSchema.TABLE_SUBTITLES,
+                "media_id = ? AND media_key != ?",
+                arrayOf(binding.mediaId.toString(), binding.mediaKey),
+            )
+            val values = ContentValues().apply {
+                put("media_key", binding.mediaKey)
+                put("media_id", binding.mediaId)
+                put("resource_url", SubtitleMediaKey.resourceUrlOf(binding.mediaKey))
+                put("provider", binding.provider)
+                put("subtitle_file_id", binding.subtitleFileId)
+                put("language", binding.language)
+                put("display_name", binding.displayName)
+                put("storage_path", binding.storagePath)
+                put("offset_ms", binding.offsetMs)
+                put("enabled", if (binding.enabled) 1 else 0)
+                put("updated_at", binding.updatedAt)
+            }
+            db.insertWithOnConflict(MediaSchema.TABLE_SUBTITLES, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
-        db.insertWithOnConflict(MediaSchema.TABLE_SUBTITLES, null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun find(mediaId: Long): SubtitleBinding? =
+    /** 优先按稳定键（资源地址）命中；旧数据或地址变化时退回按媒体行 ID 查找。 */
+    fun find(mediaId: Long, resourceUrl: String?): SubtitleBinding? {
+        val key = SubtitleMediaKey.of(mediaId, resourceUrl)
+        return query("media_key = ?", arrayOf(key))
+            ?: query("media_id = ?", arrayOf(mediaId.toString()))
+    }
+
+    fun updateOffset(mediaId: Long, resourceUrl: String?, offsetMs: Long, now: Long) {
+        val values = ContentValues().apply {
+            put("offset_ms", offsetMs)
+            put("updated_at", now)
+        }
+        update(values, mediaId, resourceUrl)
+    }
+
+    fun disable(mediaId: Long, resourceUrl: String?, now: Long) {
+        val values = ContentValues().apply {
+            put("enabled", 0)
+            put("updated_at", now)
+        }
+        update(values, mediaId, resourceUrl)
+    }
+
+    private fun update(values: ContentValues, mediaId: Long, resourceUrl: String?) {
+        val key = SubtitleMediaKey.of(mediaId, resourceUrl)
+        val updated = db.update(
+            MediaSchema.TABLE_SUBTITLES,
+            values,
+            "media_key = ?",
+            arrayOf(key),
+        )
+        if (updated == 0) {
+            db.update(MediaSchema.TABLE_SUBTITLES, values, "media_id = ?", arrayOf(mediaId.toString()))
+        }
+    }
+
+    private fun query(selection: String, args: Array<String>): SubtitleBinding? =
         db.query(
             MediaSchema.TABLE_SUBTITLES,
             COLUMNS,
-            "media_id = ?",
-            arrayOf(mediaId.toString()),
+            selection,
+            args,
             null,
             null,
             null,
@@ -834,38 +894,23 @@ class SubtitleStore(private val db: SQLiteDatabase) {
                 null
             } else {
                 SubtitleBinding(
-                    mediaId = cursor.getLong(0),
-                    provider = cursor.getString(1),
-                    subtitleFileId = cursor.getString(2),
-                    language = if (cursor.isNull(3)) null else cursor.getString(3),
-                    displayName = if (cursor.isNull(4)) null else cursor.getString(4),
-                    storagePath = if (cursor.isNull(5)) null else cursor.getString(5),
-                    offsetMs = cursor.getLong(6),
-                    enabled = cursor.getInt(7) != 0,
-                    updatedAt = cursor.getLong(8),
+                    mediaKey = cursor.getString(0),
+                    mediaId = cursor.getLong(1),
+                    provider = cursor.getString(2),
+                    subtitleFileId = cursor.getString(3),
+                    language = if (cursor.isNull(4)) null else cursor.getString(4),
+                    displayName = if (cursor.isNull(5)) null else cursor.getString(5),
+                    storagePath = if (cursor.isNull(6)) null else cursor.getString(6),
+                    offsetMs = cursor.getLong(7),
+                    enabled = cursor.getInt(8) != 0,
+                    updatedAt = cursor.getLong(9),
                 )
             }
         }
 
-    fun updateOffset(mediaId: Long, offsetMs: Long, now: Long) {
-        val values = ContentValues().apply {
-            put("offset_ms", offsetMs)
-            put("updated_at", now)
-        }
-        db.update(MediaSchema.TABLE_SUBTITLES, values, "media_id = ?", arrayOf(mediaId.toString()))
-    }
-
-    fun disable(mediaId: Long, now: Long) {
-        val values = ContentValues().apply {
-            put("enabled", 0)
-            put("updated_at", now)
-        }
-        db.update(MediaSchema.TABLE_SUBTITLES, values, "media_id = ?", arrayOf(mediaId.toString()))
-    }
-
     private companion object {
         val COLUMNS = arrayOf(
-            "media_id", "provider", "subtitle_file_id", "language", "display_name",
+            "media_key", "media_id", "provider", "subtitle_file_id", "language", "display_name",
             "storage_path", "offset_ms", "enabled", "updated_at",
         )
     }

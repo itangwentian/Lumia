@@ -62,7 +62,7 @@ class AppPlaybackDependencies(
         media.resourceUrl?.takeIf { it.isNotBlank() }?.let { loadedResourceUrls[mediaId] = it }
         val device = deviceStore.byId(media.deviceId)
         val watch = watchStore.find(mediaId)
-        val binding = subtitleStore.find(mediaId)
+        val binding = subtitleStore.find(media.id, media.resourceUrl)
         val resumePositionMs = watch?.positionMs ?: 0L
         val showResumeHint = watch != null &&
             PlaybackProgress.shouldShowResumeHint(resumePositionMs, watch.durationMs)
@@ -107,23 +107,25 @@ class AppPlaybackDependencies(
     override suspend fun updateSubtitleOffset(mediaId: Long, offsetMs: Long) {
         withContext(Dispatchers.IO) {
             if (mediaId <= 0) return@withContext
-            if (subtitleStore.find(mediaId) != null) {
-                subtitleStore.updateOffset(mediaId, offsetMs, System.currentTimeMillis())
-            }
+            subtitleStore.updateOffset(mediaId, subtitleResourceUrl(mediaId), offsetMs, System.currentTimeMillis())
         }
     }
 
     override suspend fun disableSubtitle(mediaId: Long) {
         withContext(Dispatchers.IO) {
             if (mediaId <= 0) return@withContext
-            subtitleStore.disable(mediaId, System.currentTimeMillis())
+            subtitleStore.disable(mediaId, subtitleResourceUrl(mediaId), System.currentTimeMillis())
         }
     }
 
     override suspend fun findSubtitleBinding(mediaId: Long): SubtitleBinding? =
         withContext(Dispatchers.IO) {
-            if (mediaId <= 0) null else subtitleStore.find(mediaId)
+            if (mediaId <= 0) null else subtitleStore.find(mediaId, subtitleResourceUrl(mediaId))
         }
+
+    /** 刷新后地址可能变化，优先用载入时记录的真实资源地址定位稳定字幕键。 */
+    private fun subtitleResourceUrl(mediaId: Long): String? =
+        loadedResourceUrls[mediaId] ?: mediaStore.byId(mediaId)?.resourceUrl
 
     // ---------------- 色彩输出：探测 + 设备能力 + 决策 ----------------
 
