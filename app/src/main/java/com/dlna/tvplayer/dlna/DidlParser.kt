@@ -22,6 +22,15 @@ data class DidlEntry(
     val childCount: Int?,
     /** 明确标注为 image 类型的缩略图资源（已按控制地址补全相对路径）。 */
     val thumbnailUrl: String? = null,
+    /** 服务端在条目元数据中明确声明的外挂字幕资源（未声明时不猜测同名字幕）。 */
+    val declaredSubtitles: List<DidlDeclaredSubtitle> = emptyList(),
+)
+
+/** DIDL-Lite 中明确声明的外挂字幕资源。 */
+data class DidlDeclaredSubtitle(
+    val url: String,
+    val protocolInfo: String? = null,
+    val language: String? = null,
 )
 
 /** DIDL-Lite 中的一条资源地址。 */
@@ -86,6 +95,22 @@ object DidlParser {
         return mime.startsWith("image/")
     }
 
+    private val subtitleMimes = setOf(
+        "text/srt", "application/x-subrip", "application/subrip", "application/vnd.ms-subrip",
+        "text/vtt", "text/x-ssa", "text/x-ass", "application/ssa", "application/x-ssa",
+        "application/ass", "application/x-ass",
+    )
+    private val subtitleExtensions = listOf("srt", "ass", "ssa", "vtt", "sub")
+
+    /** 服务端用 text/srt 等 mime 或字幕扩展名明确标注的字幕 res；视频 res 不在此列。 */
+    internal fun isSubtitleResource(protocolInfo: String?, url: String): Boolean {
+        val mime = protocolInfo?.split(':')?.getOrNull(2)?.trim()?.lowercase()
+        if (mime != null && mime.startsWith("video/")) return false
+        if (mime != null && (mime in subtitleMimes || mime.startsWith("text/"))) return true
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        return subtitleExtensions.any { path.endsWith(".$it") }
+    }
+
     /** 多个图片缩略图时保留分辨率/体积更大的一个。 */
     private fun pickImage(current: DidlResource?, candidate: DidlResource): DidlResource {
         if (current == null) return candidate
@@ -107,6 +132,7 @@ object DidlParser {
         var sizeBytes: Long? = null
         var resolution: String? = null
         var bitrate: Int? = null
+        var language: String? = null
     }
 
     private class EntryBuilder(
@@ -120,6 +146,11 @@ object DidlParser {
         var date: String? = null
         var albumArtUri: String? = null
         val resources = mutableListOf<DidlResource>()
+        val declaredSubtitles = mutableListOf<DidlDeclaredSubtitle>()
+
+        fun addDeclaredSubtitle(subtitle: DidlDeclaredSubtitle) {
+            if (declaredSubtitles.none { it.url == subtitle.url }) declaredSubtitles += subtitle
+        }
 
         fun build(): DidlEntry = DidlEntry(
             objectId = objectId,
@@ -132,6 +163,7 @@ object DidlParser {
             resources = resources.toList(),
             childCount = childCount,
             thumbnailUrl = thumbnailUrl,
+            declaredSubtitles = declaredSubtitles.toList(),
         )
 
         var thumbnailUrl: String? = null
@@ -142,7 +174,17 @@ object DidlParser {
         val entries = mutableListOf<DidlEntry>()
         private var current: EntryBuilder? = null
         private var resource: ResourceBuilder? = null
+        private var captionType: String? = null
         private val text = StringBuilder()
+
+        private fun attributeByLocalName(attributes: Attributes?, localName: String): String? {
+            val attrs = attributes ?: return null
+            for (index in 0 until attrs.length) {
+                val name = attrs.getLocalName(index)?.takeIf { it.isNotEmpty() } ?: attrs.getQName(index)
+                if (name == localName) return attrs.getValue(index)
+            }
+            return null
+        }
 
         override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
             val name = localName?.takeIf { it.isNotEmpty() } ?: qName ?: return
@@ -171,8 +213,10 @@ object DidlParser {
                         resource?.sizeBytes = attributes?.getValue("size")?.toLongOrNull()
                         resource?.resolution = attributes?.getValue("resolution")
                         resource?.bitrate = attributes?.getValue("bitrate")?.toIntOrNull()
+                        resource?.language = attributeByLocalName(attributes, "lang")
                     }
                 }
+                "CaptionInfoEx", "CaptionInfo" -> captionType = attributeByLocalName(attributes, "type")
             }
         }
 
@@ -194,34 +238,68 @@ object DidlParser {
                     if (entry != null && item != null) {
                         val url = value.trim()
                         if (url.isNotEmpty()) {
-                            entry.resources.add(
-                                DidlResource(
-                                    url = url,
-                                    protocolInfo = item.protocolInfo,
-                                    durationMs = item.durationMs,
-                                    sizeBytes = item.sizeBytes,
-                                    resolution = item.resolution,
-                                    bitrate = item.bitrate,
-                                ),
-                            )
-                            // 仅捕获明确标记为图片的缩略图；相对地址按控制器地址补全，视频资源行为保持不变。
-                            if (isImageResource(item.protocolInfo)) {
-                                val resolved = resolveUrl(baseUrl, url) ?: url
-                                val candidate = DidlResource(
-                                    url = resolved,
-                                    protocolInfo = item.protocolInfo,
-                                    durationMs = item.durationMs,
-                                    sizeBytes = item.sizeBytes,
-                                    resolution = item.resolution,
-                                    bitrate = item.bitrate,
+                            val resolved = resolveUrl(baseUrl, url) ?: url
+                            if (isSubtitleResource(item.protocolInfo, resolved)) {
+                                // 服务端明确声明的外挂字幕：不进入视频候选，避免被当成播放地址。
+                                entry.addDeclaredSubtitle(
+                                    DidlDeclaredSubtitle(
+                                        url = resolved,
+                                        protocolInfo = item.protocolInfo,
+                                        language = item.language,
+                                    ),
                                 )
-                                val best = pickImage(entry.thumbnailBest, candidate)
-                                entry.thumbnailBest = best
-                                entry.thumbnailUrl = best.url
+                            } else {
+                                entry.resources.add(
+                                    DidlResource(
+                                        url = url,
+                                        protocolInfo = item.protocolInfo,
+                                        durationMs = item.durationMs,
+                                        sizeBytes = item.sizeBytes,
+                                        resolution = item.resolution,
+                                        bitrate = item.bitrate,
+                                    ),
+                                )
+                                // 仅捕获明确标记为图片的缩略图；相对地址按控制器地址补全，视频资源行为保持不变。
+                                if (isImageResource(item.protocolInfo)) {
+                                    val candidate = DidlResource(
+                                        url = resolved,
+                                        protocolInfo = item.protocolInfo,
+                                        durationMs = item.durationMs,
+                                        sizeBytes = item.sizeBytes,
+                                        resolution = item.resolution,
+                                        bitrate = item.bitrate,
+                                    )
+                                    val best = pickImage(entry.thumbnailBest, candidate)
+                                    entry.thumbnailBest = best
+                                    entry.thumbnailUrl = best.url
+                                }
                             }
                         }
                     }
                     resource = null
+                }
+                "subtitleFileUri" -> {
+                    val url = value.trim()
+                    if (url.isNotEmpty()) {
+                        resolveUrl(baseUrl, url)?.let { resolved ->
+                            current?.addDeclaredSubtitle(DidlDeclaredSubtitle(url = resolved))
+                        }
+                    }
+                }
+                "CaptionInfoEx", "CaptionInfo" -> {
+                    val url = value.trim()
+                    if (url.isNotEmpty()) {
+                        resolveUrl(baseUrl, url)?.let { resolved ->
+                            val type = captionType?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "srt"
+                            current?.addDeclaredSubtitle(
+                                DidlDeclaredSubtitle(
+                                    url = resolved,
+                                    protocolInfo = "http-get:*:text/$type:*",
+                                ),
+                            )
+                        }
+                    }
+                    captionType = null
                 }
                 "container", "item" -> {
                     current?.let { if (entries.size < MAX_ENTRIES) entries.add(it.build()) }

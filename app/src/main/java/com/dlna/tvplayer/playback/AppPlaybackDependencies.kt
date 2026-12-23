@@ -5,6 +5,8 @@ import android.util.Log
 import com.dlna.tvplayer.data.DeviceStore
 import com.dlna.tvplayer.data.MediaStore
 import com.dlna.tvplayer.data.SubtitleBinding
+import com.dlna.tvplayer.data.SubtitleMediaKey
+import com.dlna.tvplayer.data.SubtitleOffsetStore
 import com.dlna.tvplayer.data.SubtitleStore
 import com.dlna.tvplayer.data.WatchStore
 import com.dlna.tvplayer.dlna.ContentDirectoryClient
@@ -40,6 +42,7 @@ class AppPlaybackDependencies(
     private val deviceStore: DeviceStore,
     private val watchStore: WatchStore,
     private val subtitleStore: SubtitleStore,
+    private val subtitleOffsetStore: SubtitleOffsetStore,
     private val contentDirectory: ContentDirectoryClient,
     private val settings: AppSettings,
     private val colorOverrides: ColorOutputOverrideStore,
@@ -63,6 +66,8 @@ class AppPlaybackDependencies(
         val device = deviceStore.byId(media.deviceId)
         val watch = watchStore.find(mediaId)
         val binding = subtitleStore.find(media.id, media.resourceUrl)
+        val mediaKey = SubtitleMediaKey.of(media.id, media.resourceUrl)
+        val subtitleOffsetMs = subtitleOffsetStore.find(mediaKey) ?: binding?.offsetMs ?: 0L
         val resumePositionMs = watch?.positionMs ?: 0L
         val showResumeHint = watch != null &&
             PlaybackProgress.shouldShowResumeHint(resumePositionMs, watch.durationMs)
@@ -75,8 +80,10 @@ class AppPlaybackDependencies(
             isContainer = media.isContainer,
             startPositionMs = if (showResumeHint) resumePositionMs else 0L,
             showResumeHint = showResumeHint,
-            subtitle = binding?.takeIf { it.enabled },
+            subtitle = binding?.takeIf { it.enabled }?.copy(offsetMs = subtitleOffsetMs),
             hasSubtitleBinding = binding != null,
+            subtitleOffsetMs = subtitleOffsetMs,
+            declaredSubtitles = media.declaredSubtitles,
         )
     }
 
@@ -107,7 +114,11 @@ class AppPlaybackDependencies(
     override suspend fun updateSubtitleOffset(mediaId: Long, offsetMs: Long) {
         withContext(Dispatchers.IO) {
             if (mediaId <= 0) return@withContext
-            subtitleStore.updateOffset(mediaId, subtitleResourceUrl(mediaId), offsetMs, System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            val url = subtitleResourceUrl(mediaId)
+            // 独立偏移表对所有字幕来源生效；同步更新已有绑定保持旧数据兼容。
+            subtitleOffsetStore.save(SubtitleMediaKey.of(mediaId, url), offsetMs, now)
+            subtitleStore.updateOffset(mediaId, url, offsetMs, now)
         }
     }
 
@@ -120,7 +131,11 @@ class AppPlaybackDependencies(
 
     override suspend fun findSubtitleBinding(mediaId: Long): SubtitleBinding? =
         withContext(Dispatchers.IO) {
-            if (mediaId <= 0) null else subtitleStore.find(mediaId, subtitleResourceUrl(mediaId))
+            if (mediaId <= 0) return@withContext null
+            val url = subtitleResourceUrl(mediaId)
+            val binding = subtitleStore.find(mediaId, url) ?: return@withContext null
+            val offset = subtitleOffsetStore.find(SubtitleMediaKey.of(mediaId, url)) ?: binding.offsetMs
+            binding.copy(offsetMs = offset)
         }
 
     /** 刷新后地址可能变化，优先用载入时记录的真实资源地址定位稳定字幕键。 */
@@ -175,6 +190,8 @@ class AppPlaybackDependencies(
             probeFailed = outcome.failed || info.status == ProbeStatus.FAILED,
         )
     }
+
+    override fun isMiniPlayerEnabled(): Boolean = settings.miniPlayerEnabled
 
     override fun requestedColorMode(mediaId: Long): RequestedColorMode {
         val override = colorOverrides.overrideFor(mediaId)

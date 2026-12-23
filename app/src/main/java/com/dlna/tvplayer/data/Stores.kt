@@ -47,6 +47,7 @@ data class StoredMedia(
     val scanGeneration: Long,
     val childCount: Int? = null,
     val thumbnailUrl: String? = null,
+    val declaredSubtitles: List<com.dlna.tvplayer.dlna.DidlDeclaredSubtitle> = emptyList(),
 )
 
 /** 设备最近一次成功同步的缓存状态。 */
@@ -251,6 +252,7 @@ class MediaStore(private val db: SQLiteDatabase) {
             put("resource_url", snapshot.resourceUrl)
             put("album_art_url", snapshot.albumArtUrl)
             put("thumbnail_url", snapshot.thumbnailUrl)
+            put("declared_subtitles", DeclaredSubtitlesCodec.encode(snapshot.declaredSubtitles))
             put("child_count", snapshot.childCount)
             put("scan_generation", generation)
         }
@@ -639,6 +641,7 @@ class MediaStore(private val db: SQLiteDatabase) {
         scanGeneration = getLong(13),
         childCount = if (isNull(14)) null else getInt(14),
         thumbnailUrl = if (isNull(15)) null else getString(15),
+        declaredSubtitles = if (isNull(16)) emptyList() else DeclaredSubtitlesCodec.decode(getString(16)),
     )
 
     private companion object {
@@ -651,7 +654,7 @@ class MediaStore(private val db: SQLiteDatabase) {
         val COLUMNS = arrayOf(
             "id", "device_id", "object_id", "parent_id", "title", "is_container", "upnp_class",
             "date", "duration_ms", "resolution", "size_bytes", "resource_url", "album_art_url",
-            "scan_generation", "child_count", "thumbnail_url",
+            "scan_generation", "child_count", "thumbnail_url", "declared_subtitles",
         )
     }
 }
@@ -812,6 +815,36 @@ data class SubtitleBinding(
     val enabled: Boolean,
     val updatedAt: Long,
 )
+
+/** 字幕校时偏移的独立持久化：与字幕来源解耦，内嵌/外挂/未绑定字幕均可按影片恢复。 */
+class SubtitleOffsetStore(private val db: SQLiteDatabase) {
+
+    /** 返回 null 表示该影片从未保存过偏移。 */
+    fun find(mediaKey: String): Long? =
+        db.query(
+            MediaSchema.TABLE_SUBTITLE_OFFSETS,
+            arrayOf("offset_ms"),
+            "media_key = ?",
+            arrayOf(mediaKey),
+            null,
+            null,
+            null,
+        ).use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else null }
+
+    fun save(mediaKey: String, offsetMs: Long, now: Long) {
+        val values = ContentValues().apply {
+            put("media_key", mediaKey)
+            put("offset_ms", offsetMs)
+            put("updated_at", now)
+        }
+        db.insertWithOnConflict(
+            MediaSchema.TABLE_SUBTITLE_OFFSETS,
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+}
 
 class SubtitleStore(private val db: SQLiteDatabase) {
 

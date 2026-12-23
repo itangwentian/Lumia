@@ -38,6 +38,7 @@ import com.dlna.tvplayer.playback.RemoteKeyMap
 import com.dlna.tvplayer.playback.SeekPreviewThrottle
 import com.dlna.tvplayer.playback.color.ColorModeSource
 import com.dlna.tvplayer.playback.color.ColorOutputMode
+import com.dlna.tvplayer.subtitle.SubtitleDownloadResult
 import com.dlna.tvplayer.ui.MediaTitleResolver
 import com.dlna.tvplayer.ui.MediaTitleUi
 import com.dlna.tvplayer.ui.home.MediaFormat
@@ -751,6 +752,28 @@ class PlayerActivity : ComponentActivity() {
                 closeSubtitlePanel()
             }
         }
+        state.declaredSubtitles.forEach { subtitle ->
+            val name = declaredSubtitleName(subtitle.url)
+            addOption(container, getString(R.string.player_subtitle_external) + "：" + name) {
+                closeSubtitlePanel()
+                val targetMediaId = mediaId
+                notify(getString(R.string.player_subtitle_external_loading))
+                lifecycleScope.launch {
+                    val repository = (application as TvPlayerApp).container.subtitleRepository
+                    val result = withContext(Dispatchers.IO) {
+                        repository.importDeclared(targetMediaId, subtitle)
+                    }
+                    if (mediaId != targetMediaId || isFinishing) return@launch
+                    when (result) {
+                        is SubtitleDownloadResult.Success -> session.applyImportedSubtitle(result.binding)
+                        is SubtitleDownloadResult.Failure ->
+                            notify(getString(R.string.player_subtitle_external_failed, result.message))
+                        else ->
+                            notify(getString(R.string.player_subtitle_external_failed, "字幕文件格式不支持"))
+                    }
+                }
+            }
+        }
         session.subtitleTracks().forEach { track ->
             addOption(container, getString(R.string.player_subtitle_embedded) + "：" + track.name) {
                 session.selectSubtitleTrack(track.id)
@@ -780,6 +803,12 @@ class PlayerActivity : ComponentActivity() {
             ).apply { bottomMargin = 12 }
         }
         container.addView(view)
+    }
+
+    private fun declaredSubtitleName(url: String): String {
+        val raw = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+        val decoded = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+        return decoded.takeIf { it.isNotBlank() } ?: getString(R.string.player_subtitle_external)
     }
 
     private fun adjustOffset(deltaMs: Long) {

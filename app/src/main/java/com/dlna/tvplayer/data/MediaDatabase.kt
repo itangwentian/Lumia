@@ -8,12 +8,13 @@ import android.database.sqlite.SQLiteOpenHelper
 /** 表结构与版本常量，独立于 `SQLiteOpenHelper` 以便单元测试直接校验。 */
 object MediaSchema {
 
-    const val VERSION = 5
+    const val VERSION = 7
 
     const val TABLE_DEVICES = "devices"
     const val TABLE_MEDIA = "media"
     const val TABLE_WATCH = "watch_history"
     const val TABLE_SUBTITLES = "subtitle_bindings"
+    const val TABLE_SUBTITLE_OFFSETS = "subtitle_offsets"
     const val TABLE_DEVICE_SYNC = "device_sync"
     const val TABLE_COVERS = "covers"
     const val TABLE_COVER_FAILURES = "cover_failures"
@@ -92,6 +93,15 @@ object MediaSchema {
         )
     """.trimIndent()
 
+    /** 独立于字幕来源保存的校时偏移：内嵌字幕、未下载字幕时同样可以按影片恢复。 */
+    val CREATE_SUBTITLE_OFFSETS: String = """
+        CREATE TABLE $TABLE_SUBTITLE_OFFSETS (
+            media_key TEXT PRIMARY KEY,
+            offset_ms INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL
+        )
+    """.trimIndent()
+
     val CREATE_STATEMENTS: List<String> = listOf(
         """
         CREATE TABLE $TABLE_DEVICES (
@@ -122,11 +132,13 @@ object MediaSchema {
             scan_generation INTEGER NOT NULL,
             child_count INTEGER,
             thumbnail_url TEXT,
+            declared_subtitles TEXT,
             UNIQUE(device_id, object_id)
         )
         """.trimIndent(),
         CREATE_WATCH,
         CREATE_SUBTITLES,
+        CREATE_SUBTITLE_OFFSETS,
         CREATE_DEVICE_SYNC,
         CREATE_COVERS,
         CREATE_COVER_FAILURES,
@@ -172,6 +184,25 @@ class MediaDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 5) {
             migrateSubtitleBindings(db)
         }
+        if (oldVersion < 6) {
+            migrateSubtitleOffsets(db)
+        }
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE ${MediaSchema.TABLE_MEDIA} ADD COLUMN declared_subtitles TEXT")
+        }
+    }
+
+    /** v5 -> v6：新增独立校时偏移表，并把旧字幕绑定里已保存的偏移迁移过来。 */
+    private fun migrateSubtitleOffsets(db: SQLiteDatabase) {
+        db.execSQL(MediaSchema.CREATE_SUBTITLE_OFFSETS)
+        db.execSQL(
+            """
+            INSERT OR REPLACE INTO ${MediaSchema.TABLE_SUBTITLE_OFFSETS} (media_key, offset_ms, updated_at)
+            SELECT media_key, offset_ms, updated_at
+            FROM ${MediaSchema.TABLE_SUBTITLES}
+            WHERE offset_ms != 0
+            """.trimIndent(),
+        )
     }
 
     /**

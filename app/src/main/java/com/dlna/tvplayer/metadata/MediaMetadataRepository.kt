@@ -189,32 +189,52 @@ class MediaMetadataRepository(
 }
 
 /**
- * 缓存条目是否与请求片名（或别名）规范化一致且年份不冲突；
- * 一字之差的近似片名（文件名错别字命中正确影片）还要求双方时长吻合，避免旧同名影片误命中。
+ * 缓存条目是否与请求片名（或元数据原名/别名）规范化一致且年份不冲突；
+ * 一字之差的近似片名（文件名错别字命中正确影片）还要求双方时长吻合，避免旧同名影片误命中；
+ * 外文片名与豆瓣本地化片名语言不同（如 Zootopia/疯狂动物城）时，按豆瓣来源与时长校验兜底。
  */
 internal fun MediaMetadata.isAccurateForRequest(request: CoverRequest): Boolean {
-    val level = CoverMatcher.matchLevel(title, request)
-    if (level == CoverMatcher.MATCH_NONE) return false
+    val level = (listOf(title) + aliases)
+        .maxOfOrNull { CoverMatcher.matchLevel(it, request) }
+        ?: CoverMatcher.MATCH_NONE
     if (request.year != null && year != null && kotlin.math.abs(year - request.year) > 1) return false
+    if (level == CoverMatcher.MATCH_EXACT) return true
     if (level == CoverMatcher.MATCH_NEAR) {
         return CoverMatcher.durationStatus(request.durationMinutes, durations) == true
     }
-    return true
+    // 外文文件名抓取到豆瓣本地化片名（如 Zootopia → 疯狂动物城）时字面无法匹配；
+    // 豆瓣来源且标题语言不同，再用时长校验兜底，避免旧缓存命中错误影片。
+    if (level == CoverMatcher.MATCH_NONE && !doubanId.isNullOrBlank() && isCrossLanguage(request)) {
+        return CoverMatcher.durationStatus(request.durationMinutes, durations) != false
+    }
+    return false
 }
 
+private fun MediaMetadata.isCrossLanguage(request: CoverRequest): Boolean {
+    val metaHasCjk = (listOf(title) + aliases).any { name -> name.any { it.isCjkIdeograph() } }
+    val requestHasCjk = (listOf(request.title) + request.aliases)
+        .any { name -> name.any { it.isCjkIdeograph() } }
+    return metaHasCjk != requestHasCjk
+}
+
+private fun Char.isCjkIdeograph(): Boolean = this in '\u4E00'..'\u9FFF'
+
 /**
- * 是否为确定正确的豆瓣完全匹配元数据：来源为豆瓣、内容完整，且片名（或请求别名）规范化后
- * 与豆瓣片名精确一致；请求带年份时豆瓣年份必须与之相同。
+ * 是否为确定正确的豆瓣完全匹配元数据：来源为豆瓣、内容完整，且请求片名（或别名）规范化后
+ * 与豆瓣片名/原名/又名之一精确一致；请求带年份时豆瓣年份必须与之相同。
  */
 internal fun MediaMetadata.isConfirmedExactMatch(request: CoverRequest): Boolean {
     if (!found || !isComplete || doubanId.isNullOrBlank()) return false
-    val metaTitle = CoverMatcher.normalizeTitle(title)
-    if (metaTitle.isEmpty()) return false
+    val metaTitles = (listOf(title) + aliases)
+        .map { CoverMatcher.normalizeTitle(it) }
+        .filter { it.isNotEmpty() }
+        .toSet()
+    if (metaTitles.isEmpty()) return false
     val targets = (listOf(request.title) + request.aliases)
         .map { CoverMatcher.normalizeTitle(it) }
         .filter { it.isNotEmpty() }
         .toSet()
-    if (metaTitle !in targets) return false
+    if (metaTitles.none { it in targets }) return false
     if (request.year != null && year != request.year) return false
     return true
 }

@@ -79,9 +79,17 @@ class DoubanMetadataFetcher(
         val year = detail.year ?: subject.year
         val doubanId = detail.id ?: subject.id
         val reviews = fetchAllReviews(request, doubanId, title, year, detail.titles)
+        val aliases = buildList {
+            addAll(detail.titles)
+            subject.altTitle?.let { add(it) }
+            add(subject.title)
+        }.map { CoverSearchParsing.cleanText(it) }
+            .filter { it.isNotBlank() && it != title }
+            .distinct()
         return MediaMetadata(
             key = request.cacheKey,
             title = title,
+            aliases = aliases,
             year = year,
             coverUrl = detail.coverUrl ?: subject.coverUrl,
             intro = detail.intro,

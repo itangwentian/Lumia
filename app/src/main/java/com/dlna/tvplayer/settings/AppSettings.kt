@@ -30,10 +30,22 @@ class AppSettings(context: Context) {
         get() = ColorOutputMode.fromStorageKey(prefs.getString(KEY_COLOR_DEFAULT, null))
         set(value) = prefs.edit().putString(KEY_COLOR_DEFAULT, value.storageKey).apply()
 
+    /** 全屏返回是否切换为应用内小窗；默认开启。 */
+    var miniPlayerEnabled: Boolean
+        get() = prefs.getBoolean(KEY_MINI_PLAYER_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_MINI_PLAYER_ENABLED, value).apply()
+
+    /** 抓取到封面与简介的影视是否先进入影视介绍页；默认开启。 */
+    var detailPageEnabled: Boolean
+        get() = prefs.getBoolean(KEY_DETAIL_PAGE_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_DETAIL_PAGE_ENABLED, value).apply()
+
     private companion object {
         const val KEY_API_KEY = "opensubtitles_api_key"
         const val KEY_USER = "opensubtitles_user"
         const val KEY_PRIVACY = "subtitle_privacy_accepted"
         const val KEY_COLOR_DEFAULT = "color_output_default"
+        const val KEY_MINI_PLAYER_ENABLED = "mini_player_enabled"
+        const val KEY_DETAIL_PAGE_ENABLED = "detail_page_enabled"
     }
 }

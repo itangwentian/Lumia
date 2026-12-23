@@ -47,6 +47,8 @@ data class PlaybackUiState(
     val durationMs: Long = 0L,
     val seekable: Boolean = false,
     val subtitleOffsetMs: Long = 0L,
+    /** 服务端在媒体元数据中明确声明的外挂字幕。 */
+    val declaredSubtitles: List<com.dlna.tvplayer.dlna.DidlDeclaredSubtitle> = emptyList(),
     val tracksVersion: Int = 0,
     // ---- 色彩输出 / 格式探测 / 运行时诊断 ----
     val colorPlan: PlaybackPlan? = null,
@@ -81,6 +83,9 @@ data class PlaybackMediaSnapshot(
     val showResumeHint: Boolean,
     val subtitle: SubtitleBinding?,
     val hasSubtitleBinding: Boolean,
+    /** 已保存的字幕校时偏移，对任意字幕来源生效。 */
+    val subtitleOffsetMs: Long = 0L,
+    val declaredSubtitles: List<com.dlna.tvplayer.dlna.DidlDeclaredSubtitle> = emptyList(),
 )
 
 /** 会话与数据层/引擎的边界，便于单元测试替换。 */
@@ -101,6 +106,9 @@ interface PlaybackSessionDependencies {
     /** 当前请求模式（单片覆盖优先，否则全局默认）。 */
     fun requestedColorMode(mediaId: Long): RequestedColorMode =
         RequestedColorMode(ColorOutputMode.AUTO, ColorModeSource.GLOBAL_DEFAULT)
+
+    /** 设置项：是否允许全屏返回进入小窗。 */
+    fun isMiniPlayerEnabled(): Boolean = true
 
     /** 保存/删除单片覆盖；[mode] 为 null 表示恢复自动（删除覆盖键）。 */
     suspend fun saveColorOverride(mediaId: Long, mode: ColorOutputMode?) {}
@@ -202,6 +210,7 @@ class PlaybackSession(
 
     /** 全屏返回：保存进度并切换为小窗，不释放引擎、不重载媒体。 */
     fun enterMini(): Boolean {
+        if (!dependencies.isMiniPlayerEnabled()) return false
         val current = _state.value
         if (current.mode != PlaybackMode.FULLSCREEN || engine == null) return false
         if (current.playerState is PlayerState.Failed) return false
@@ -263,7 +272,7 @@ class PlaybackSession(
             activeSnapshot = snapshot
             pendingSubtitleRestore = snapshot.subtitle
             subtitleAutoSelected = false
-            subtitleOffsetMs = 0L
+            subtitleOffsetMs = snapshot.subtitleOffsetMs
             currentAudioTrack = null
             currentSubtitleSource = SubtitleSourceState.Off
             val requested = dependencies.requestedColorMode(mediaId)
@@ -275,6 +284,8 @@ class PlaybackSession(
                     showResumeHint = snapshot.showResumeHint,
                     subtitle = snapshot.subtitle,
                     hasSubtitleBinding = snapshot.hasSubtitleBinding,
+                    subtitleOffsetMs = snapshot.subtitleOffsetMs,
+                    declaredSubtitles = snapshot.declaredSubtitles,
                     preparing = false,
                     ready = snapshot.resourceUrl != null,
                     positionMs = snapshot.startPositionMs,
@@ -911,7 +922,7 @@ class PlaybackSession(
             pendingSubtitleRestore = null
             val path = binding.storagePath
             if (binding.enabled && path != null && File(path).exists()) {
-                applySubtitleFileInternal(path, binding.offsetMs, SubtitleSourceState.OnlineCache(path))
+                applySubtitleFileInternal(path, subtitleOffsetMs, SubtitleSourceState.OnlineCache(path))
             } else if (path != null && !File(path).exists()) {
                 emit("字幕文件已丢失，已关闭字幕")
                 disableSubtitleSilently()
@@ -1122,6 +1133,7 @@ class PlaybackSession(
         } ?: return
         subtitleAutoSelected = true
         current.selectSubtitleTrack(chinese.id)
+        current.setSubtitleDelayMs(subtitleOffsetMs)
         currentSubtitleSource = SubtitleSourceState.Embedded(describeTrack(chinese, tracks))
     }
 
@@ -1203,6 +1215,8 @@ class PlaybackSession(
             tracks.firstOrNull { it.id == trackId }?.let {
                 currentSubtitleSource = SubtitleSourceState.Embedded(describeTrack(it, tracks))
                 subtitleAutoSelected = true
+                // 切换内嵌轨也应用该影片已保存的校时偏移。
+                current.setSubtitleDelayMs(subtitleOffsetMs)
             }
         }
     }
@@ -1241,6 +1255,19 @@ class PlaybackSession(
         engine?.selectSubtitleTrack(-1)
         val mediaId = _state.value.mediaId
         if (mediaId > 0) scope.launch { dependencies.disableSubtitle(mediaId) }
+    }
+
+    /** 挂载服务端声明的外挂字幕（已由数据层下载并写入绑定），沿用该影片已保存的校时偏移。 */
+    fun applyImportedSubtitle(binding: SubtitleBinding) {
+        val path = binding.storagePath
+        if (path == null || !File(path).exists()) {
+            emit("外挂字幕文件不存在")
+            return
+        }
+        _state.update {
+            it.copy(subtitle = binding.copy(offsetMs = subtitleOffsetMs), hasSubtitleBinding = true)
+        }
+        applySubtitleFileInternal(path, subtitleOffsetMs, SubtitleSourceState.OnlineCache(path))
     }
 
     /** 字幕搜索页返回后重新读取绑定并挂载；失败时提示并恢复播放。 */

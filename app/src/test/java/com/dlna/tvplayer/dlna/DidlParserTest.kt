@@ -91,6 +91,33 @@ class DidlParserTest {
     }
 
     @Test
+    fun `解析服务端声明的外挂字幕且不混入视频候选`() {
+        val xml = """
+            <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
+                xmlns:dc="http://purl.org/dc/elements/1.1/"
+                xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"
+                xmlns:sec="http://www.samsung.com/XML/namespace">
+              <item id="66" parentID="64">
+                <dc:title>带外挂字幕.mp4</dc:title>
+                <res protocolInfo="http-get:*:video/mp4:*">http://192.168.1.10:8200/media/66.mp4</res>
+                <res protocolInfo="http-get:*:text/srt:*" xml:lang="zh">/media/66.srt</res>
+                <upnp:subtitleFileUri>http://192.168.1.10:8200/media/66.zh.ass</upnp:subtitleFileUri>
+                <sec:CaptionInfoEx sec:type="srt">http://192.168.1.10:8200/media/66.en.srt</sec:CaptionInfoEx>
+              </item>
+            </DIDL-Lite>
+        """.trimIndent()
+        val entry = DidlParser.parse(xml, "http://192.168.1.10:8200/ctl/ContentDir").single()
+
+        assertEquals(1, entry.resources.size)
+        assertEquals("http://192.168.1.10:8200/media/66.mp4", entry.resources.single().url)
+        assertEquals(3, entry.declaredSubtitles.size)
+        assertEquals("http://192.168.1.10:8200/media/66.srt", entry.declaredSubtitles[0].url)
+        assertEquals("zh", entry.declaredSubtitles[0].language)
+        assertEquals("http://192.168.1.10:8200/media/66.zh.ass", entry.declaredSubtitles[1].url)
+        assertEquals("http://192.168.1.10:8200/media/66.en.srt", entry.declaredSubtitles[2].url)
+    }
+
+    @Test
     fun `空 DIDL 返回空列表`() {
         val entries = DidlParser.parse("<DIDL-Lite></DIDL-Lite>")
         assertTrue(entries.isEmpty())

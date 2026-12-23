@@ -34,6 +34,7 @@ class MediaCacheTest {
         val meta = MediaMetadata(
             key = "流浪地球2#2023",
             title = "流浪地球2",
+            aliases = listOf("The Wandering Earth II"),
             year = 2023,
             coverUrl = "https://img1.doubanio.com/p1.jpg",
             intro = "太阳即将毁灭。",
@@ -249,5 +250,56 @@ class MediaCacheTest {
         assertEquals(meta, repository.peek(matchedRequest))
         assertNull(repository.peek(mismatchRequest))
         assertNull(repository.peek(noDurationRequest))
+    }
+
+    @Test
+    fun `外文文件名通过元数据原名或又名命中本地化标题`() {
+        val cache = cache()
+        val request = CoverRequest("Zootopia", year = 2016, durationMinutes = 109)
+        val meta = MediaMetadata(
+            key = request.cacheKey,
+            title = "疯狂动物城",
+            aliases = listOf("Zootopia", "优兽大都会"),
+            year = 2016,
+            coverUrl = "https://img9.doubanio.com/view/photo/l_ratio_poster/public/p2315672647.jpg",
+            intro = "简介",
+            rating = 9.2,
+            durations = "109分钟",
+            doubanId = "25662329",
+            reviews = listOf(MediaReview(content = "短评")),
+            found = true,
+        )
+        cache.writeMeta(meta)
+        val repository = MediaMetadataRepository(cache)
+
+        assertEquals(meta, repository.peek(request))
+        assertTrue(meta.isDetailReady())
+        assertTrue(meta.isConfirmedExactMatch(request))
+        assertTrue(!meta.copy(aliases = emptyList()).isConfirmedExactMatch(request))
+    }
+
+    @Test
+    fun `旧缓存外文片名与本地化片名语言不同且时长吻合时可命中`() {
+        val request = CoverRequest("Zootopia", year = 2016, durationMinutes = 109)
+        val legacy = MediaMetadata(
+            key = request.cacheKey,
+            title = "疯狂动物城",
+            year = 2016,
+            coverUrl = "https://img9.doubanio.com/view/photo/l_ratio_poster/public/p2315672647.jpg",
+            intro = "简介",
+            durations = "109分钟",
+            doubanId = "25662329",
+            found = true,
+        )
+
+        assertTrue(legacy.isAccurateForRequest(request))
+        assertTrue(!legacy.copy(doubanId = null).isAccurateForRequest(request))
+        assertTrue(!legacy.copy(durations = "90分钟").isAccurateForRequest(request))
+        // 同语言片名不一致仍视为串片，不能靠跨语言兜底放行。
+        assertTrue(
+            !legacy.isAccurateForRequest(
+                CoverRequest("流浪地球", year = 2016, durationMinutes = 109),
+            ),
+        )
     }
 }

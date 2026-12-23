@@ -8,6 +8,7 @@ import com.dlna.tvplayer.data.DeviceStore
 import com.dlna.tvplayer.data.MediaDatabase
 import com.dlna.tvplayer.data.MediaStore
 import com.dlna.tvplayer.data.SubtitleMediaKey
+import com.dlna.tvplayer.data.SubtitleOffsetStore
 import com.dlna.tvplayer.data.SubtitleStore
 import com.dlna.tvplayer.data.WatchStore
 import com.dlna.tvplayer.dlna.ContentDirectoryClient
@@ -47,6 +48,7 @@ class AppContainer(context: Context) {
     val mediaStore = MediaStore(database.writableDatabase)
     val watchStore = WatchStore(database.writableDatabase)
     val subtitleStore = SubtitleStore(database.writableDatabase)
+    val subtitleOffsetStore = SubtitleOffsetStore(database.writableDatabase)
 
     val settings = AppSettings(context)
 
@@ -114,6 +116,7 @@ class AppContainer(context: Context) {
                 deviceStore = deviceStore,
                 watchStore = watchStore,
                 subtitleStore = subtitleStore,
+                subtitleOffsetStore = subtitleOffsetStore,
                 contentDirectory = contentDirectory,
                 settings = settings,
                 colorOverrides = colorOutputOverrides,
