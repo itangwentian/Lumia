@@ -14,10 +14,6 @@ class AppSettings(context: Context) {
             ?: BuildConfig.OPEN_SUBTITLES_API_KEY.trim()
         set(value) = prefs.edit().putString(KEY_API_KEY, value.trim()).apply()
 
-    var openSubtitlesUser: String
-        get() = prefs.getString(KEY_USER, "")?.trim().orEmpty()
-        set(value) = prefs.edit().putString(KEY_USER, value.trim()).apply()
-
     fun hasApiKey(): Boolean = openSubtitlesApiKey.isNotBlank()
 
     /** 首次在线搜索前展示隐私说明，确认后不再重复弹出（任务 6.2）。 */
@@ -42,7 +38,6 @@ class AppSettings(context: Context) {
 
     private companion object {
         const val KEY_API_KEY = "opensubtitles_api_key"
-        const val KEY_USER = "opensubtitles_user"
         const val KEY_PRIVACY = "subtitle_privacy_accepted"
         const val KEY_COLOR_DEFAULT = "color_output_default"
         const val KEY_MINI_PLAYER_ENABLED = "mini_player_enabled"
