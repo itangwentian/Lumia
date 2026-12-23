@@ -22,7 +22,7 @@ import com.dlna.tvplayer.playback.color.EngineId
  * 已核对的 API 与单位（任务 1.6 风险记录）：
  * - `MediaPlayer.time` / `length` 单位为毫秒，与 [PlayerEngine] 一致，不需要换算；
  * - `MediaPlayer.setTime(long)` 入参毫秒，返回实际跳转到的毫秒值；
- * - `MediaPlayer.setSpuDelay(long)` 入参毫秒，正值为字幕更晚出现；
+ * - `MediaPlayer.setSpuDelay(long)` 入参微秒，正值为字幕更晚出现，适配层由毫秒换算；
  * - `MediaPlayer.addSlave(int type, Uri uri, boolean select)` 的 type 取
  *   [IMedia.Slave.Type.Subtitle]，动态挂载字幕并在当前播放会话内立即生效；
  * - 字幕轨枚举 `getSpuTracks()` 返回 [MediaPlayer.TrackDescription]（id + name），
@@ -53,6 +53,7 @@ class LibVlcEngine(
          * 2ch 立体声内容不会触发 binauralizer，保持原样输出。
          */
         const val STEREO_MODE_HEADPHONES = 6
+        const val MICROS_PER_MS = 1000L
 
         /** libvlc-all AAR 自带的 HRTF 文件；应用默认数据目录无法定位到它，需要复制到私有目录后显式指定。 */
         const val HRTF_ASSET_PATH = "hrtfs/dodeca_and_7channel_3DSL_HRTF.sofa"
@@ -439,7 +440,9 @@ class LibVlcEngine(
 
     override fun setSubtitleDelayMs(delayMs: Long) {
         if (released) return
-        postEngine { player.setSpuDelay(delayMs) }
+        // LibVLC 字幕延迟单位为微秒，直接传毫秒会缩小 1000 倍导致调节几乎不可见。
+        val delayUs = delayMs * MICROS_PER_MS
+        postEngine { player.setSpuDelay(delayUs) }
     }
 
     /**

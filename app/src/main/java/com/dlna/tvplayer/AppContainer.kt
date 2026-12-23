@@ -7,6 +7,7 @@ import com.dlna.tvplayer.cover.SqliteCoverIndex
 import com.dlna.tvplayer.data.DeviceStore
 import com.dlna.tvplayer.data.MediaDatabase
 import com.dlna.tvplayer.data.MediaStore
+import com.dlna.tvplayer.data.SubtitleMediaKey
 import com.dlna.tvplayer.data.SubtitleStore
 import com.dlna.tvplayer.data.WatchStore
 import com.dlna.tvplayer.dlna.ContentDirectoryClient
@@ -82,6 +83,9 @@ class AppContainer(context: Context) {
         context = context,
         subtitleStore = subtitleStore,
         settings = settings,
+        mediaKeyResolver = { mediaId ->
+            SubtitleMediaKey.of(mediaId, mediaStore.byId(mediaId)?.resourceUrl)
+        },
     )
 
     val contentDirectory = ContentDirectoryClient(http)

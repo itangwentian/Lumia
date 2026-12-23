@@ -57,6 +57,7 @@
     <string name="player_offset_later">延后 0.5 秒</string>
     <string name="player_offset_reset">重置</string>
     <string name="player_offset_value">当前偏移 %1$d 毫秒</string>
+    <string name="player_offset_item">字幕校时：当前偏移 %1$d 毫秒</string>
     <string name="player_loading">正在打开视频…</string>
     <string name="player_no_resource">该影片没有可播放的资源地址</string>
     <string name="player_seek_disabled">服务端不支持跳转，无法快进或续播</string>
@@ -68,7 +69,7 @@
     <string name="player_playlist_title">播放列表 · 同目录其他视频</string>
     <string name="player_playlist_hint">左右选择，确认播放，按返回或下键收起</string>
     <string name="player_playlist_empty">同目录没有其他可播放的视频</string>
-    <string name="player_subtitle_panel_hint">上下选择，左右调节字幕时间</string>
+    <string name="player_subtitle_panel_hint">上下选择，选中字幕校时后左右调节、确定键重置</string>
     <string name="player_audio_none">没有可选音轨</string>
     <string name="player_subtitle_none">无字幕</string>
     <string name="player_subtitle_search">搜索字幕</string>
@@ -92,6 +93,7 @@
     <string name="subtitle_downloading">正在下载字幕…</string>
     <string name="subtitle_applied">已挂载字幕：%1$s</string>
     <string name="subtitle_offset_hint">左键提前 0.5 秒，右键延后 0.5 秒</string>
+    <string name="player_offset_control_hint">左右键调整字幕偏移（左提前 / 右延后 0.5 秒），确定键重置</string>
     <string name="settings_title">设置</string>
     <string name="settings_clear_cache">清理字幕缓存</string>
     <string name="settings_cache_cleared">已清理字幕缓存</string>

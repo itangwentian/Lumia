@@ -8,7 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper
 /** 表结构与版本常量，独立于 `SQLiteOpenHelper` 以便单元测试直接校验。 */
 object MediaSchema {
 
-    const val VERSION = 4
+    const val VERSION = 5
 
     const val TABLE_DEVICES = "devices"
     const val TABLE_MEDIA = "media"
@@ -71,6 +71,27 @@ object MediaSchema {
         )
     """.trimIndent()
 
+    /**
+     * 字幕绑定以稳定的资源地址（media_key）为主键，不使用会在媒体行重建时级联删除的外键：
+     * DLNA 服务端 object_id 漂移或重扫会删除并重建媒体行，media_id 随之中断，
+     * 绑定若挂在 media_id 上会在关闭应用后重扫时被一并清空。
+     */
+    val CREATE_SUBTITLES: String = """
+        CREATE TABLE $TABLE_SUBTITLES (
+            media_key TEXT PRIMARY KEY,
+            media_id INTEGER NOT NULL,
+            resource_url TEXT,
+            provider TEXT NOT NULL,
+            subtitle_file_id TEXT NOT NULL,
+            language TEXT,
+            display_name TEXT,
+            storage_path TEXT,
+            offset_ms INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL
+        )
+    """.trimIndent()
+
     val CREATE_STATEMENTS: List<String> = listOf(
         """
         CREATE TABLE $TABLE_DEVICES (
@@ -105,19 +126,7 @@ object MediaSchema {
         )
         """.trimIndent(),
         CREATE_WATCH,
-        """
-        CREATE TABLE $TABLE_SUBTITLES (
-            media_id INTEGER PRIMARY KEY REFERENCES $TABLE_MEDIA(id) ON DELETE CASCADE,
-            provider TEXT NOT NULL,
-            subtitle_file_id TEXT NOT NULL,
-            language TEXT,
-            display_name TEXT,
-            storage_path TEXT,
-            offset_ms INTEGER NOT NULL DEFAULT 0,
-            enabled INTEGER NOT NULL DEFAULT 1,
-            updated_at INTEGER NOT NULL
-        )
-        """.trimIndent(),
+        CREATE_SUBTITLES,
         CREATE_DEVICE_SYNC,
         CREATE_COVERS,
         CREATE_COVER_FAILURES,
@@ -126,6 +135,7 @@ object MediaSchema {
         "CREATE INDEX idx_media_title ON $TABLE_MEDIA(title)",
         "CREATE INDEX idx_media_resource_url ON $TABLE_MEDIA(resource_url)",
         "CREATE INDEX idx_watch_resource_url ON $TABLE_WATCH(resource_url)",
+        "CREATE INDEX idx_subtitles_media ON $TABLE_SUBTITLES(media_id)",
     )
 }
 
@@ -159,6 +169,39 @@ class MediaDatabase(context: Context) : SQLiteOpenHelper(
             db.execSQL(MediaSchema.CREATE_COVER_FAILURES)
             db.execSQL("CREATE INDEX idx_covers_device_file ON ${MediaSchema.TABLE_COVERS}(device_udn, media_file_name)")
         }
+        if (oldVersion < 5) {
+            migrateSubtitleBindings(db)
+        }
+    }
+
+    /**
+     * v4 -> v5：字幕绑定主键由 media_id 改为 media_key（优先资源地址），
+     * 并移除指向媒体行的级联删除外键，避免重扫重建媒体行后字幕绑定被清空。
+     * 旧记录的键格式需与 [SubtitleMediaKey.of] 保持一致。
+     */
+    private fun migrateSubtitleBindings(db: SQLiteDatabase) {
+        val legacyTable = LEGACY_SUBTITLE_TABLE
+        db.execSQL("ALTER TABLE ${MediaSchema.TABLE_SUBTITLES} RENAME TO $legacyTable")
+        db.execSQL(MediaSchema.CREATE_SUBTITLES)
+        db.execSQL(
+            """
+            INSERT INTO ${MediaSchema.TABLE_SUBTITLES} (
+                media_key, media_id, resource_url, provider, subtitle_file_id, language,
+                display_name, storage_path, offset_ms, enabled, updated_at
+            )
+            SELECT
+                CASE
+                    WHEN m.resource_url IS NOT NULL AND m.resource_url != '' THEN 'url:' || m.resource_url
+                    ELSE 'id:' || s.media_id
+                END,
+                s.media_id, m.resource_url, s.provider, s.subtitle_file_id, s.language,
+                s.display_name, s.storage_path, s.offset_ms, s.enabled, s.updated_at
+            FROM $legacyTable s
+            LEFT JOIN ${MediaSchema.TABLE_MEDIA} m ON m.id = s.media_id
+            """.trimIndent(),
+        )
+        db.execSQL("DROP TABLE $legacyTable")
+        db.execSQL("CREATE INDEX idx_subtitles_media ON ${MediaSchema.TABLE_SUBTITLES}(media_id)")
     }
 
     /**
@@ -309,5 +352,6 @@ class MediaDatabase(context: Context) : SQLiteOpenHelper(
     private companion object {
         const val DATABASE_NAME = "tvplayer.db"
         const val LEGACY_WATCH_TABLE = "watch_history_v2_legacy"
+        const val LEGACY_SUBTITLE_TABLE = "subtitle_bindings_v4_legacy"
     }
 }

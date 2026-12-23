@@ -194,10 +194,13 @@ class PlayerActivity : ComponentActivity() {
         binding.playerColorNotice.setOnClickListener {
             if (session.state.value.blockedMessage != null) openColorPanel()
         }
-        binding.playerOffsetEarlier.setOnClickListener { adjustOffset(-OFFSET_STEP_MS) }
-        binding.playerOffsetLater.setOnClickListener { adjustOffset(OFFSET_STEP_MS) }
-        binding.playerOffsetReset.setOnClickListener {
+        // 字幕校时单项：选中后左右键调整偏移，确定键重置。
+        binding.playerOffsetControl.setOnClickListener {
             session.adjustOffset(-session.state.value.subtitleOffsetMs)
+            updateOffsetLabel()
+        }
+        binding.playerOffsetControl.setOnFocusChangeListener { _, hasFocus ->
+            binding.playerOffsetHint.visibility = if (hasFocus) View.VISIBLE else View.GONE
         }
         binding.playerRoot.setOnClickListener { if (!controlsVisible) showControls() }
     }
@@ -708,7 +711,8 @@ class PlayerActivity : ComponentActivity() {
         lastTracksVersion = session.state.value.tracksVersion
         buildSubtitleOptions()
         binding.playerSubtitlePanel.visibility = View.VISIBLE
-        (binding.playerSubtitleOptions.getChildAt(0) ?: binding.playerOffsetEarlier).requestFocus()
+        binding.playerOffsetHint.visibility = View.GONE
+        (binding.playerSubtitleOptions.getChildAt(0) ?: binding.playerOffsetControl).requestFocus()
     }
 
     private fun toggleSubtitlePanel() {
@@ -784,8 +788,8 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun updateOffsetLabel() {
-        binding.playerOffsetValue.text =
-            getString(R.string.player_offset_value, session.state.value.subtitleOffsetMs)
+        binding.playerOffsetControl.text =
+            getString(R.string.player_offset_item, session.state.value.subtitleOffsetMs)
     }
 
     // ---------------- 同目录播放列表 ----------------
@@ -1004,11 +1008,13 @@ class PlayerActivity : ComponentActivity() {
                 }
 
                 KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if (event.action == KeyEvent.ACTION_DOWN) {
-                        adjustOffset(if (code == KeyEvent.KEYCODE_DPAD_LEFT) -OFFSET_STEP_MS else OFFSET_STEP_MS)
+                    if (currentFocus?.id == R.id.player_offset_control) {
+                        if (event.action == KeyEvent.ACTION_DOWN) {
+                            adjustOffset(if (code == KeyEvent.KEYCODE_DPAD_LEFT) -OFFSET_STEP_MS else OFFSET_STEP_MS)
+                        }
                         true
                     } else {
-                        true
+                        super.dispatchKeyEvent(event)
                     }
                 }
 
