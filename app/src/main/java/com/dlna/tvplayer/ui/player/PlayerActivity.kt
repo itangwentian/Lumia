@@ -195,6 +195,8 @@ class PlayerActivity : ComponentActivity() {
         binding.playerColorNotice.setOnClickListener {
             if (session.state.value.blockedMessage != null) openColorPanel()
         }
+        binding.playerColorEntry.setOnClickListener { openColorPanel() }
+        binding.playerInfoEntry.setOnClickListener { openPlaybackInfo() }
         // 字幕校时单项：选中后左右键调整偏移，确定键重置。
         binding.playerOffsetControl.setOnClickListener {
             session.adjustOffset(-session.state.value.subtitleOffsetMs)
@@ -1144,6 +1146,11 @@ class PlayerActivity : ComponentActivity() {
     @SuppressLint("RestrictedApi")
     private fun handleDownKey(event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN) return true
+        // 焦点在底部入口按钮上时先回到进度条，其余情况按下键打开播放列表。
+        val focused = currentFocus?.id
+        if (focused == R.id.player_color_entry || focused == R.id.player_info_entry) {
+            return super.dispatchKeyEvent(event)
+        }
         if (event.repeatCount == 0) togglePlaylist()
         return true
     }
@@ -1347,9 +1354,10 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    /** 当前焦点是否位于播放控制栏内（进度条）。 */
+    /** 当前焦点是否位于播放控制栏内（进度条或底部入口按钮）。 */
     private fun focusInControls(): Boolean {
-        return currentFocus?.id == R.id.player_seek
+        val id = currentFocus?.id
+        return id == R.id.player_seek || id == R.id.player_color_entry || id == R.id.player_info_entry
     }
 
     // ---------------- 生命周期 ----------------

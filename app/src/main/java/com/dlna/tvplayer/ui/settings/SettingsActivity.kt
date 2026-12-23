@@ -43,11 +43,10 @@ class SettingsActivity : ComponentActivity() {
         buildColorDefaultOptions(settings)
 
         lifecycleScope.launch {
-            val (key, user) = withContext(Dispatchers.IO) {
-                settings.openSubtitlesApiKey to settings.openSubtitlesUser
+            val key = withContext(Dispatchers.IO) {
+                settings.openSubtitlesApiKey
             }
             binding.settingsApiKey.setText(key)
-            binding.settingsUser.setText(user)
         }
 
         binding.settingsClearCacheBtn.setOnClickListener {
@@ -63,7 +62,6 @@ class SettingsActivity : ComponentActivity() {
             lifecycleScope.launch {
                 withContext(Dispatchers.IO) {
                     settings.openSubtitlesApiKey = binding.settingsApiKey.text.toString()
-                    settings.openSubtitlesUser = binding.settingsUser.text.toString()
                 }
                 Toast.makeText(this@SettingsActivity, com.dlna.tvplayer.R.string.settings_saved, Toast.LENGTH_SHORT).show()
                 finish()
