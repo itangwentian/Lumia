@@ -110,6 +110,9 @@ class PlaybackSessionTest {
         val disabled = mutableListOf<Long>()
         var refreshedUrl: String? = null
         var binding: SubtitleBinding? = null
+        var miniPlayerEnabled: Boolean = true
+
+        override fun isMiniPlayerEnabled(): Boolean = miniPlayerEnabled
 
         override fun createEngine(): PlayerEngine = FakeEngine().also { engines += it }
 
@@ -191,6 +194,19 @@ class PlaybackSessionTest {
         assertEquals(1, engine.loadCalls.size)
         assertEquals(1, deps.engines.size)
         assertEquals(SavedProgress(1L, 60_000L, 100_000L), deps.saved.last())
+    }
+
+    @Test
+    fun enterMiniDisabledFallsBackWithoutSwitchingMode() {
+        deps.snapshots[1L] = snapshot(1, "影片 A")
+        session.openFullscreen(1L)
+        val engine = deps.engines[0]
+        engine.emitProgress(60_000L, 100_000L)
+        deps.miniPlayerEnabled = false
+
+        assertFalse(session.enterMini())
+        assertEquals(PlaybackMode.FULLSCREEN, session.state.value.mode)
+        assertFalse(engine.released)
     }
 
     @Test

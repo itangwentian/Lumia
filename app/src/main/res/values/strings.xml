@@ -52,6 +52,9 @@
     <string name="player_subtitle_online">在线搜索</string>
     <string name="player_subtitle_local">已下载字幕</string>
     <string name="player_subtitle_embedded">内嵌字幕</string>
+    <string name="player_subtitle_external">外挂字幕</string>
+    <string name="player_subtitle_external_loading">正在加载外挂字幕…</string>
+    <string name="player_subtitle_external_failed">外挂字幕加载失败：%1$s</string>
     <string name="player_subtitle_offset_title">字幕时间调节</string>
     <string name="player_offset_earlier">提前 0.5 秒</string>
     <string name="player_offset_later">延后 0.5 秒</string>
@@ -105,6 +108,16 @@
     <string name="settings_color_default">全局默认色彩输出（未做单片覆盖的影片使用）</string>
     <string name="settings_color_default_hint">单片覆盖在播放页「画面 → 色彩输出」中设置；「恢复自动」会清除该片覆盖。</string>
     <string name="settings_color_saved">默认色彩输出已更新</string>
+    <string name="settings_mini_player">小窗播放</string>
+    <string name="settings_mini_player_on">开启</string>
+    <string name="settings_mini_player_off">关闭</string>
+    <string name="settings_mini_player_hint">开启后全屏播放按返回键缩小为右下角小窗继续播放；关闭后按返回键直接退出播放。</string>
+    <string name="settings_mini_player_saved">小窗播放设置已更新</string>
+    <string name="settings_detail_page">显示影视介绍页</string>
+    <string name="settings_detail_page_on">开启</string>
+    <string name="settings_detail_page_off">关闭</string>
+    <string name="settings_detail_page_hint">开启后，抓取到封面、简介等信息的影视点击先进入影视介绍页；关闭后点击直接播放。</string>
+    <string name="settings_detail_page_saved">影视介绍页设置已更新</string>
     <string name="player_color_panel">画面 · 色彩输出</string>
     <string name="player_color_current">当前请求：%1$s（来源：%2$s）</string>
     <string name="player_color_source_global">全局默认</string>

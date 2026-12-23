@@ -1,5 +1,6 @@
 package com.dlna.tvplayer.data
 
+import com.dlna.tvplayer.dlna.DidlDeclaredSubtitle
 import com.dlna.tvplayer.dlna.DidlEntry
 import com.dlna.tvplayer.dlna.ResourceSelector
 
@@ -18,7 +19,38 @@ data class MediaSnapshot(
     val albumArtUrl: String?,
     val childCount: Int?,
     val thumbnailUrl: String? = null,
+    val declaredSubtitles: List<DidlDeclaredSubtitle> = emptyList(),
 )
+
+/** 服务端声明的外挂字幕列表与数据库文本列的编解码（每行 `language\tprotocolInfo\turl`）。 */
+object DeclaredSubtitlesCodec {
+
+    fun encode(subtitles: List<DidlDeclaredSubtitle>): String? {
+        if (subtitles.isEmpty()) return null
+        return subtitles.joinToString("\n") { subtitle ->
+            listOf(
+                subtitle.language.orEmpty(),
+                subtitle.protocolInfo.orEmpty(),
+                subtitle.url,
+            ).joinToString("\t") { it.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+        }
+    }
+
+    fun decode(raw: String?): List<DidlDeclaredSubtitle> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split('\n').mapNotNull { line ->
+            val parts = line.split('\t')
+            if (parts.size < 3) return@mapNotNull null
+            val url = parts[2].trim()
+            if (url.isEmpty()) return@mapNotNull null
+            DidlDeclaredSubtitle(
+                url = url,
+                protocolInfo = parts[1].takeIf { it.isNotBlank() },
+                language = parts[0].takeIf { it.isNotBlank() },
+            )
+        }
+    }
+}
 
 /** 单个目录与缓存的差异结果。 */
 data class MediaDiffResult(
@@ -50,6 +82,7 @@ object MediaDiffer {
             albumArtUrl = entry.albumArtUri,
             childCount = entry.childCount,
             thumbnailUrl = entry.thumbnailUrl,
+            declaredSubtitles = entry.declaredSubtitles,
         )
     }
 
@@ -67,6 +100,7 @@ object MediaDiffer {
         albumArtUrl = media.albumArtUrl,
         childCount = media.childCount,
         thumbnailUrl = media.thumbnailUrl,
+        declaredSubtitles = media.declaredSubtitles,
     )
 
     fun sameContent(remote: MediaSnapshot, cached: MediaSnapshot): Boolean =
@@ -81,7 +115,8 @@ object MediaDiffer {
             remote.resourceUrl == cached.resourceUrl &&
             remote.albumArtUrl == cached.albumArtUrl &&
             remote.childCount == cached.childCount &&
-            remote.thumbnailUrl == cached.thumbnailUrl
+            remote.thumbnailUrl == cached.thumbnailUrl &&
+            remote.declaredSubtitles == cached.declaredSubtitles
 
     fun diff(
         existing: Map<String, StoredMedia>,

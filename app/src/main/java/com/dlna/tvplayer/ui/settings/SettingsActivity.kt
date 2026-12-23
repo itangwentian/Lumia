@@ -38,6 +38,8 @@ class SettingsActivity : ComponentActivity() {
             session = (application as TvPlayerApp).container.playback,
         )
         val settings = AppSettings(this)
+        buildMiniPlayerOptions(settings)
+        buildDetailPageOptions(settings)
         buildColorDefaultOptions(settings)
 
         lifecycleScope.launch {
@@ -67,6 +69,96 @@ class SettingsActivity : ComponentActivity() {
                 finish()
             }
         }
+    }
+
+    /** 小窗播放开关，选择后立即持久化；关闭时收回正在播放的小窗会话。 */
+    private fun buildMiniPlayerOptions(settings: AppSettings) {
+        val container = binding.settingsMiniPlayerOptions
+        fun render() {
+            container.removeAllViews()
+            val selected = settings.miniPlayerEnabled
+            listOf(true to R.string.settings_mini_player_on, false to R.string.settings_mini_player_off)
+                .forEach { (enabled, labelRes) ->
+                    val isSelected = enabled == selected
+                    val view = android.widget.TextView(this).apply {
+                        text = (if (isSelected) "● " else "") + getString(labelRes)
+                        textSize = 14f
+                        setTextColor(
+                            androidx.core.content.ContextCompat.getColor(
+                                this@SettingsActivity,
+                                if (isSelected) R.color.focus_stroke else R.color.text_primary,
+                            ),
+                        )
+                        setBackgroundResource(R.drawable.top_bar_button_bg)
+                        isFocusable = true
+                        isClickable = true
+                        setPadding(20, 14, 20, 14)
+                        layoutParams = android.widget.LinearLayout.LayoutParams(
+                            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginEnd = 12 }
+                        setOnClickListener {
+                            settings.miniPlayerEnabled = enabled
+                            if (!enabled) {
+                                val playback = (application as TvPlayerApp).container.playback
+                                if (playback.state.value.mode == com.dlna.tvplayer.playback.PlaybackMode.MINI) {
+                                    playback.exitAndRelease()
+                                }
+                            }
+                            Toast.makeText(
+                                this@SettingsActivity,
+                                R.string.settings_mini_player_saved,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            render()
+                        }
+                    }
+                    container.addView(view)
+                }
+        }
+        render()
+    }
+
+    /** 影视介绍页开关，选择后立即持久化；开启时抓取到封面与简介的影视点击先进入介绍页。 */
+    private fun buildDetailPageOptions(settings: AppSettings) {
+        val container = binding.settingsDetailPageOptions
+        fun render() {
+            container.removeAllViews()
+            val selected = settings.detailPageEnabled
+            listOf(true to R.string.settings_detail_page_on, false to R.string.settings_detail_page_off)
+                .forEach { (enabled, labelRes) ->
+                    val isSelected = enabled == selected
+                    val view = android.widget.TextView(this).apply {
+                        text = (if (isSelected) "● " else "") + getString(labelRes)
+                        textSize = 14f
+                        setTextColor(
+                            androidx.core.content.ContextCompat.getColor(
+                                this@SettingsActivity,
+                                if (isSelected) R.color.focus_stroke else R.color.text_primary,
+                            ),
+                        )
+                        setBackgroundResource(R.drawable.top_bar_button_bg)
+                        isFocusable = true
+                        isClickable = true
+                        setPadding(20, 14, 20, 14)
+                        layoutParams = android.widget.LinearLayout.LayoutParams(
+                            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginEnd = 12 }
+                        setOnClickListener {
+                            settings.detailPageEnabled = enabled
+                            Toast.makeText(
+                                this@SettingsActivity,
+                                R.string.settings_detail_page_saved,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            render()
+                        }
+                    }
+                    container.addView(view)
+                }
+        }
+        render()
     }
 
     /** 全局默认色彩输出（未做单片覆盖的影片使用），选择后立即持久化。 */

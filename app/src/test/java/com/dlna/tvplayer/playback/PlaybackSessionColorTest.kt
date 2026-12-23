@@ -408,6 +408,23 @@ class PlaybackSessionColorTest {
     }
 
     @Test
+    fun `重开影片后加载已保存的字幕偏移并应用到内嵌字幕`() {
+        val url = "http://example.com/1.mp4"
+        deps.snapshots[1L] = snapshot(1, "影片", url).copy(subtitleOffsetMs = 400L)
+        deps.infos[url] = hdr10Info
+        deps.caps = DeviceColorCapabilities(apiLevel = 30, hdr10 = ColorCapabilityStatus.NATIVE)
+
+        session.openFullscreen(1L)
+        val engine = deps.engines[0]
+        engine.subtitleTrackList = listOf(TrackInfo(7, "简体中文", "chi"))
+        engine.emitState(PlayerState.Playing)
+
+        assertEquals(400L, session.state.value.subtitleOffsetMs)
+        session.selectSubtitleTrack(7)
+        assertEquals(400L, engine.subtitleDelays.last())
+    }
+
+    @Test
     fun `无单片覆盖时使用全局默认并标记来源全局默认`() {
         val url = "http://example.com/1.mp4"
         deps.snapshots[1L] = snapshot(1, "HDR 影片", url)

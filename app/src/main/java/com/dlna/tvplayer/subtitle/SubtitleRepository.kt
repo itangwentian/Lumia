@@ -4,6 +4,9 @@ import android.content.Context
 import com.dlna.tvplayer.data.SubtitleBinding
 import com.dlna.tvplayer.data.SubtitleMediaKey
 import com.dlna.tvplayer.data.SubtitleStore
+import com.dlna.tvplayer.dlna.DidlDeclaredSubtitle
+import com.dlna.tvplayer.dlna.LanHttpClient
+import com.dlna.tvplayer.dlna.LanHttpPolicy
 import com.dlna.tvplayer.settings.AppSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -47,6 +50,7 @@ class SubtitleRepository(
 ) {
 
     private val appContext = context.applicationContext
+    private val http = LanHttpClient()
     private val downloadMutex = Mutex()
     private val cache = object : LinkedHashMap<String, CachedResult>() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedResult>?): Boolean =
@@ -163,6 +167,57 @@ class SubtitleRepository(
             }
         }
 
+    /**
+     * 导入 DLNA 服务端在条目元数据中明确声明的外挂字幕：
+     * 只从声明地址下载（不猜测同名字幕 URL），沿用解压/编码标准化/校验/原子落盘/绑定流程。
+     */
+    suspend fun importDeclared(mediaId: Long, subtitle: DidlDeclaredSubtitle): SubtitleDownloadResult =
+        downloadMutex.withLock {
+            withContext(Dispatchers.IO) {
+                if (!LanHttpPolicy.isAllowed(subtitle.url)) {
+                    return@withContext SubtitleDownloadResult.Failure("外挂字幕地址不在允许范围内")
+                }
+                val now = clock()
+                val sourceName = declaredFileName(subtitle.url)
+                val bytes = runCatching { http.getBytes(subtitle.url) }
+                    .getOrElse { return@withContext SubtitleDownloadResult.Failure("外挂字幕下载失败：${it.readableMessage()}") }
+                val extracted = SubtitleArchive.extractAll(bytes, sourceName)
+                if (extracted.isEmpty()) {
+                    return@withContext SubtitleDownloadResult.Failure("字幕文件格式不支持")
+                }
+                val picked = extracted.firstOrNull {
+                    val language = subtitle.language?.trim().orEmpty()
+                    language.isNotEmpty() && it.fileName.contains(language, ignoreCase = true)
+                } ?: extracted.first()
+                val displayName = picked.fileName.takeIf { SubtitleArchive.isSubtitleName(it) } ?: sourceName
+
+                val normalized = SubtitleEncoding.normalizeToUtf8(picked.bytes)
+                val mediaKey = mediaKeyResolver(mediaId)
+                val target = File(directoryFor(mediaKey), safeFileName(displayName))
+                if (!SubtitleFileWriter.validate(normalized.first, target.name)) {
+                    return@withContext SubtitleDownloadResult.Failure("字幕内容无效或时间轴损坏")
+                }
+                SubtitleFileWriter.writeAtomic(target, normalized.first).getOrElse {
+                    return@withContext SubtitleDownloadResult.Failure("字幕写入失败：${it.readableMessage()}")
+                }
+                val binding = SubtitleBinding(
+                    mediaKey = mediaKey,
+                    mediaId = mediaId,
+                    provider = "dlna",
+                    subtitleFileId = subtitle.url,
+                    language = subtitle.language,
+                    displayName = displayName,
+                    storagePath = target.absolutePath,
+                    offsetMs = 0,
+                    enabled = true,
+                    updatedAt = now,
+                )
+                subtitleStore.save(binding)
+                pruneCache(mediaId)
+                SubtitleDownloadResult.Success(binding, normalized.second)
+            }
+        }
+
     /** 删除某影片已下载的字幕文件（绑定表由字幕关闭逻辑处理）。 */
     fun clearFiles(mediaId: Long) {
         directoryFor(mediaKeyResolver(mediaId)).listFiles()?.forEach { it.delete() }
@@ -233,6 +288,13 @@ class SubtitleRepository(
         MessageDigest.getInstance("SHA-256")
             .digest(mediaKey.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
+
+    private fun declaredFileName(url: String): String {
+        val raw = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+        val decoded = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+        val name = decoded.trim().takeIf { it.isNotBlank() } ?: "subtitle"
+        return if (name.contains('.')) name else "$name.srt"
+    }
 
     private fun safeFileName(raw: String): String {
         val cleaned = raw.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]"), "_")

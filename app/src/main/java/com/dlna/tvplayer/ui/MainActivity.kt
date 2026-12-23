@@ -190,12 +190,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 有封面与简介的影视先进入介绍页，在该页面按“立即播放”开始播放；否则保持直接播放。 */
+    /** 设置开启且有封面与简介的影视先进入介绍页，在该页面按“立即播放”开始播放；否则保持直接播放。 */
     private fun openMedia(media: StoredMedia) {
         val request = CoverQuery.fromTitle(media.title, media.durationMs)
         val meta = request?.let { container.mediaMetadata.peek(it) }
         val hasLocalCover = !media.albumArtUrl.isNullOrBlank()
-        if (request != null && meta != null && meta.isDetailReady(hasLocalCover)) {
+        if (container.settings.detailPageEnabled &&
+            request != null &&
+            meta != null &&
+            meta.isDetailReady(hasLocalCover)
+        ) {
             DetailActivity.start(
                 this,
                 media.id,

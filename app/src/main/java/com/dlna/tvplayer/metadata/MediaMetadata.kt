@@ -21,6 +21,8 @@ data class MediaReview(
 data class MediaMetadata(
     val key: String,
     val title: String,
+    /** 豆瓣条目的原名/又名，用于外文文件名与本地化片名互相校验。 */
+    val aliases: List<String> = emptyList(),
     val year: Int? = null,
     val coverUrl: String? = null,
     val intro: String? = null,
@@ -54,6 +56,7 @@ data class MediaMetadata(
         mapOf(
             "key" to key,
             "title" to title,
+            "aliases" to aliases,
             "year" to year,
             "coverUrl" to coverUrl,
             "intro" to intro,
@@ -120,6 +123,7 @@ data class MediaMetadata(
                 MediaMetadata(
                     key = key,
                     title = root.jsonString("title").orEmpty(),
+                    aliases = root.jsonStringList("aliases").map { it.trim() }.filter { it.isNotEmpty() },
                     year = root.jsonInt("year"),
                     coverUrl = root.jsonString("coverUrl"),
                     intro = root.jsonString("intro"),
