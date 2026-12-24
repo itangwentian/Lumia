@@ -6,4 +6,20 @@
     <color name="surface_elevated">#FF2A2A2E</color>
     <color name="player_progress_played">#CC2E5E99</color>
     <color name="player_progress_knob">#E6A9C7F5</color>
+
+    <!-- 影视详情 v2：沉浸式大图详情与影评网格 -->
+    <color name="detail_bg_top">#FF0A1622</color>
+    <color name="detail_bg_bottom">#FF03070D</color>
+    <color name="detail_scrim_dim">#33000000</color>
+    <color name="detail_text_primary">#FFF7F9FB</color>
+    <color name="detail_text_body">#FFD9E2E7</color>
+    <color name="detail_text_secondary">#FFA7C3C9</color>
+    <color name="detail_text_tertiary">#FFC0CBD3</color>
+    <color name="detail_gold">#FFFFCD89</color>
+    <color name="detail_mint">#FF94F3DE</color>
+    <color name="detail_brand_mint">#FF98EBDB</color>
+    <color name="detail_play_bg">#FFF5F5F7</color>
+    <color name="detail_play_text">#FF0B1622</color>
+    <color name="review_card">#FF20313E</color>
+    <color name="review_card_selected">#FF27444D</color>
 </resources>

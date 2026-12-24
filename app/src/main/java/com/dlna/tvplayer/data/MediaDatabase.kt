@@ -4,11 +4,12 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import java.io.File
 
 /** 表结构与版本常量，独立于 `SQLiteOpenHelper` 以便单元测试直接校验。 */
 object MediaSchema {
 
-    const val VERSION = 7
+    const val VERSION = 8
 
     const val TABLE_DEVICES = "devices"
     const val TABLE_MEDIA = "media"
@@ -158,6 +159,8 @@ class MediaDatabase(context: Context) : SQLiteOpenHelper(
     MediaSchema.VERSION,
 ) {
 
+    private val appContext: Context = context.applicationContext
+
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.setForeignKeyConstraintsEnabled(true)
@@ -190,6 +193,31 @@ class MediaDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 7) {
             db.execSQL("ALTER TABLE ${MediaSchema.TABLE_MEDIA} ADD COLUMN declared_subtitles TEXT")
         }
+        if (oldVersion < 8) {
+            migrateDlnaThumbnailCovers(db)
+        }
+    }
+
+    /**
+     * v7 -> v8：旧流程先采用 DLNA 服务器缩略图，部分服务器对该类片源返回下载站 Logo 等占位图。
+     * 改为在线海报优先后，清空这些封面，让自动流程重新抓取；同时删除对应的本地图片文件。
+     */
+    private fun migrateDlnaThumbnailCovers(db: SQLiteDatabase) {
+        val files = ArrayList<String>()
+        db.query(
+            MediaSchema.TABLE_COVERS,
+            arrayOf("file_name"),
+            "source = ?",
+            arrayOf("DLNA_THUMBNAIL"),
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) files += cursor.getString(0)
+        }
+        db.delete(MediaSchema.TABLE_COVERS, "source = ?", arrayOf("DLNA_THUMBNAIL"))
+        val directory = File(appContext.filesDir, "covers")
+        files.forEach { name -> runCatching { File(directory, name).delete() } }
     }
 
     /** v5 -> v6：新增独立校时偏移表，并把旧字幕绑定里已保存的偏移迁移过来。 */

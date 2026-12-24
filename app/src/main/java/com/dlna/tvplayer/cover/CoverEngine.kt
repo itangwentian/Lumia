@@ -29,8 +29,8 @@ import kotlin.coroutines.coroutineContext
 /**
  * 封面获取引擎：按规格顺序逐级获取并持久化到 [CoverStore]。
  *
- * 顺序：0 本地已保存（自动命中立即结束，无网络/取帧）→ 1 DLNA albumArtURI 与明确
- * 标注为图片的缩略图 → 2 在线影视海报（复用元数据与多站检索）→ 3 媒体内嵌封面 → 4 视频典型帧 → 5 失败。
+ * 顺序：0 本地已保存（自动命中立即结束，无网络/取帧）→ 1 DLNA albumArtURI → 2 在线影视海报
+ * （复用元数据与多站检索）→ 3 DLNA 缩略图 → 4 媒体内嵌封面 → 5 视频典型帧 → 6 失败。
  *
  * 调度：单 worker 串行处理（取帧内部全局并发 1），可见卡片优先；快速滚动暂停自动派发；
  * 播放中中止取帧并重新排队，播放结束恢复；同一视频请求合并，手动更新优先并可抢占未完成的自动任务。
@@ -327,12 +327,9 @@ class CoverEngine(
                 return commit(processed, source, null, attempts.toList())
             }
 
-            // 阶段 1：DLNA albumArtURI 与明确标为图片的缩略图
+            // 阶段 1：DLNA albumArtURI
             val lanHeaders = mapOf("User-Agent" to COVER_USER_AGENT, "Accept" to "image/*,*/*;q=0.8")
             tryRemoteImage(CoverSource.DLNA_ALBUM_ART, target.albumArtUrl, true, lanHeaders)?.let { return it }
-            if (!target.thumbnailUrl.isNullOrBlank() && target.thumbnailUrl != target.albumArtUrl) {
-                tryRemoteImage(CoverSource.DLNA_THUMBNAIL, target.thumbnailUrl, true, lanHeaders)?.let { return it }
-            }
 
             // 阶段 2：在线影视海报（仅发送片名/年份/时长等影视信息）
             val request = CoverQuery.fromTitle(target.title, target.identity.durationMs)
@@ -388,7 +385,12 @@ class CoverEngine(
                 attempts += CoverAttemptLog(key, "ONLINE", 0, 0, false, "no_query")
             }
 
-            // 阶段 3/4：内嵌封面与视频典型帧（Range-only、共享预算、播放中暂停）
+            // 阶段 2.5：DLNA 缩略图（部分服务器会返回下载站 Logo、片头截图等占位图，故放在在线海报之后）
+            if (!target.thumbnailUrl.isNullOrBlank() && target.thumbnailUrl != target.albumArtUrl) {
+                tryRemoteImage(CoverSource.DLNA_THUMBNAIL, target.thumbnailUrl, true, lanHeaders)?.let { return it }
+            }
+
+            // 阶段 4/5：内嵌封面与视频典型帧（Range-only、共享预算、播放中暂停）
             val videoUrl = target.resourceUrl?.takeIf {
                 !it.isNullOrBlank() && LanHttpPolicy.isAllowed(it, allowCleartextLan = true)
             }

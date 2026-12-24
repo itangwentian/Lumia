@@ -74,7 +74,7 @@ class AppContainer(context: Context) {
     /** 封面原图与影视元数据的本地磁盘缓存。 */
     val mediaCache = MediaCache(java.io.File(appContext.filesDir, "media_cache"))
 
-    /** 豆瓣元数据（简介/评分/影评）缓存与抓取仓库。 */
+    /** 多来源影视元数据（豆瓣 + TMDB 基础资料，豆瓣/猫眼影评）缓存与抓取仓库。 */
     val mediaMetadata = MediaMetadataRepository(
         cache = mediaCache,
         scope = appScope,

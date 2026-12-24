@@ -28,13 +28,22 @@ data class CoverRequest(
     val year: Int? = null,
     val aliases: List<String> = emptyList(),
     val durationMinutes: Int? = null,
+    val season: Int? = null,
+    val episode: Int? = null,
 ) {
+    /** 文件名带季/集信息时按剧集处理，检索 TMDB 时优先 /search/tv。 */
+    val isSeriesRequest: Boolean get() = season != null || episode != null
+
     /**
      * 元数据与封面缓存键。检索/校验规则升级后加版本前缀：避免继续命中旧源存下的
      * 失败负缓存、错别字片名匹配到的同名旧片与小尺寸旧封面。
-     * v7：豆瓣搜索接口换成 /search/movie，并按时长过滤同名旧片，需作废旧串片封面。
+     * v13：TMDB 域名切换、英文重音/“&”等价、上/下部分部匹配、英文别名与精确兜底防错配升级。
      */
-    val cacheKey: String get() = "v7:$title#${year ?: ""}"
+    val cacheKey: String
+        get() = buildString {
+            append("v13:").append(title).append('#').append(year ?: "")
+            if (isSeriesRequest) append("#tv").append(season ?: "").append('e').append(episode ?: "")
+        }
 }
 
 /** 封面检索关键词：清洗文件名中的集数、清晰度、发布组等标签，保留片名、别名与年份。 */
@@ -82,6 +91,8 @@ object CoverQuery {
             year = parsed?.year,
             aliases = aliases,
             durationMinutes = durationMinutes,
+            season = parsed?.season,
+            episode = parsed?.episode,
         )
     }
 
@@ -319,34 +330,54 @@ internal object CoverMatcher {
         "(?:第[0-9零一二三四五六七八九十两]+季|第[0-9零一二三四五六七八九十两]+部|" +
             "season[0-9]+|s[0-9]{1,2}|part[0-9]+)$"
     )
+    /** 仅去除明确的分部后缀（如“上部”“ 下”“(上)”），避免误伤“云上”等正常片名。 */
+    private val PART_SUFFIX = Regex(
+        "(?:[上下](?:部|集|篇)|[\\s（(【\\[]+[上下](?:部|集|篇)?[）)】\\]]?)\\s*$"
+    )
     private val DURATION_HOURS = Regex("(\\d+)\\s*(?:小时|时|h|hour)", RegexOption.IGNORE_CASE)
     private val DURATION_MINUTES = Regex("(\\d+)\\s*(?:分钟|分|min|m(?![a-z]))", RegexOption.IGNORE_CASE)
     private val BARE_NUMBER = Regex("(\\d+)")
+    /** 仅将英文语境中的“&”视作“and”，避免影响“绝命毒师 & 第五季”这类中文季号后缀。 */
+    private val AMPERSAND_AND = Regex("(?<=[A-Za-z0-9])\\s*&\\s*(?=[A-Za-z0-9])")
 
     fun normalizeTitle(value: String): String =
-        Normalizer.normalize(CoverSearchParsing.cleanText(value), Normalizer.Form.NFKC)
+        Normalizer.normalize(CoverSearchParsing.cleanText(value), Normalizer.Form.NFKD)
+            .let { AMPERSAND_AND.replace(it, " and ") }
             .lowercase()
             .filter { it.isLetterOrDigit() }
 
+    fun stripPartSuffix(value: String): String =
+        PART_SUFFIX.replace(CoverSearchParsing.cleanText(value), "").trim()
+
     fun baseTitle(value: String): String =
-        SEASON_SUFFIX.replace(normalizeTitle(value), "")
+        SEASON_SUFFIX.replace(normalizeTitle(stripPartSuffix(value)), "")
 
     /**
-     * 是否为一字之差的近似片名（如文件名错别字“捕风捉影”与“捕风追影”）：
-     * 规范化后等长、至少 4 个字符、仅一处不同，且差异字符均为汉字，避免集数/数字差异误判。
+     * 是否为近似片名：规范化后等长且仅一处不同的汉字（如“捕风捉影/捕风追影”），
+     * 或长片名仅少/多一个汉字（如“这杀手不太冷静/这个杀手不太冷静”）。
+     * 数字差异不算近似，避免集数/续集误判。
      */
     fun isNearTitle(first: String, second: String): Boolean {
-        if (first == second || first.length != second.length || first.length < NEAR_TITLE_MIN_LENGTH) {
-            return false
+        if (first == second) return false
+        if (first.length == second.length) {
+            if (first.length < NEAR_TITLE_MIN_LENGTH) return false
+            var diffIndex = -1
+            for (index in first.indices) {
+                if (first[index] == second[index]) continue
+                if (diffIndex >= 0) return false
+                diffIndex = index
+            }
+            if (diffIndex < 0) return false
+            return isCjkIdeograph(first[diffIndex]) && isCjkIdeograph(second[diffIndex])
         }
-        var diffIndex = -1
-        for (index in first.indices) {
-            if (first[index] == second[index]) continue
-            if (diffIndex >= 0) return false
-            diffIndex = index
+        val shorter = if (first.length < second.length) first else second
+        val longer = if (first.length < second.length) second else first
+        if (longer.length - shorter.length != 1 || shorter.length < NEAR_TITLE_MIN_LENGTH) return false
+        for (index in longer.indices) {
+            if (!isCjkIdeograph(longer[index])) continue
+            if (longer.removeRange(index, index + 1) == shorter) return true
         }
-        if (diffIndex < 0) return false
-        return isCjkIdeograph(first[diffIndex]) && isCjkIdeograph(second[diffIndex])
+        return false
     }
 
     private fun isCjkIdeograph(ch: Char): Boolean = ch in '\u4E00'..'\u9FFF'

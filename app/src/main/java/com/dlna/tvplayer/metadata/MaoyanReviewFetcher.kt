@@ -16,6 +16,14 @@ internal data class MaoyanMovie(
     val year: Int?,
 )
 
+/** 猫眼短评一页的抓取结果：影片 ID、本页短评、下一页偏移与是否已到底。 */
+data class MaoyanReviewPage(
+    val movieId: String,
+    val reviews: List<MediaReview>,
+    val nextOffset: Int,
+    val exhausted: Boolean,
+)
+
 /**
  * 猫眼短评抓取：搜索匹配影片 → mmdb 短评接口。
  * 与豆瓣一致，仅在片名精确匹配且年份不冲突时才采用，避免串片。
@@ -29,12 +37,24 @@ class MaoyanReviewFetcher(
     private val userAgent: String = USER_AGENT,
 ) {
 
-    suspend fun fetch(title: String, year: Int?, aliases: List<String> = emptyList()): List<MediaReview> =
-        withContext(Dispatchers.IO) {
-            if (title.isBlank()) return@withContext emptyList()
-            val movie = findMovie(title, year, aliases) ?: return@withContext emptyList()
-            fetchComments(movie.id)
-        }
+    /**
+     * 抓取一页猫眼短评：给出 [movieId] 时直接按 [offset] 续抓；
+     * 否则按片名/别名搜索匹配影片后从 [offset] 开始抓取。失败返回 null。
+     */
+    suspend fun fetchPage(
+        title: String,
+        year: Int?,
+        aliases: List<String> = emptyList(),
+        offset: Int = 0,
+        movieId: String? = null,
+    ): MaoyanReviewPage? = withContext(Dispatchers.IO) {
+        val id = movieId?.takeIf { it.isNotBlank() }
+            ?: run {
+                if (title.isBlank()) return@withContext null
+                findMovie(title, year, aliases)?.id ?: return@withContext null
+            }
+        fetchCommentsPage(id, offset)
+    }
 
     private suspend fun findMovie(title: String, year: Int?, aliases: List<String>): MaoyanMovie? {
         val queries = (listOf(title) + aliases)
@@ -51,11 +71,19 @@ class MaoyanReviewFetcher(
         return null
     }
 
-    private suspend fun fetchComments(movieId: String): List<MediaReview> {
+    private suspend fun fetchCommentsPage(movieId: String, offset: Int): MaoyanReviewPage? {
         val url = "https://m.maoyan.com/mmdb/comments/movie/${CoverSearchParsing.urlEncode(movieId)}.json" +
-            "?offset=0&limit=$COMMENT_LIMIT&_v_=yes"
-        val body = attempt { http.get(url, allowCleartextLan = false, headers = headers()) } ?: return emptyList()
-        return parseComments(body)
+            "?offset=$offset&limit=$COMMENT_LIMIT&_v_=yes"
+        val body = attempt { http.get(url, allowCleartextLan = false, headers = headers()) } ?: return null
+        val root = MiniJson.parse(body).asJsonMap() ?: return null
+        val rawCount = root.jsonArray("cmts").orEmpty().size
+        val exhausted = rawCount < COMMENT_LIMIT
+        return MaoyanReviewPage(
+            movieId = movieId,
+            reviews = parseComments(body),
+            nextOffset = if (exhausted) offset else offset + COMMENT_LIMIT,
+            exhausted = exhausted,
+        )
     }
 
     private fun headers(): Map<String, String> = mapOf(
@@ -80,7 +108,7 @@ class MaoyanReviewFetcher(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         const val REVIEW_COUNT = 12
         const val MAX_QUERIES = 3
-        private const val COMMENT_LIMIT = 20
+        private const val COMMENT_LIMIT = REVIEW_COUNT
 
         internal fun searchUrl(query: String): String =
             "https://m.maoyan.com/ajax/search?kw=${CoverSearchParsing.urlEncode(query)}&cityId=1&stype=-1"
