@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 /**
  * 多来源元数据抓取：豆瓣（rexxar）+ TMDB 并发抓取基础资料后按字段缺口合并，
@@ -17,23 +18,64 @@ class CompositeMetadataFetcher(
     private val douban: DoubanMetadataFetcher = DoubanMetadataFetcher(),
     private val tmdb: TmdbMetadataFetcher = TmdbMetadataFetcher(),
     private val clock: () -> Long = { System.currentTimeMillis() },
-) {
+) : MetadataFetcher {
 
-    suspend fun fetchBasic(request: CoverRequest): MediaMetadata? = withContext(Dispatchers.IO) {
-        coroutineScope {
-            val doubanDeferred = async { safe { douban.fetchBasic(request) } }
-            val tmdbDeferred = async { safe { tmdb.fetch(request) } }
-            val doubanMeta = doubanDeferred.await()
-            val tmdbMeta = tmdbDeferred.await()
-            MetadataMerger.merge(request, doubanMeta, tmdbMeta, clock())
+    override suspend fun fetchBasicDetailed(request: CoverRequest): MetadataFetchResult =
+        withContext(Dispatchers.IO) {
+            val signal = FetchErrorSignal()
+            withContext(signal) {
+                coroutineScope {
+                    val doubanDeferred = async { safe { douban.fetchBasic(request) } }
+                    val tmdbDeferred = async { safe { tmdb.fetch(request) } }
+                    val merged = MetadataMerger.merge(request, doubanDeferred.await(), tmdbDeferred.await(), clock())
+                    when (classifyFetch(merged, signal)) {
+                        MetadataFetchStatus.MATCHED -> MetadataFetchResult.matched(requireNotNull(merged))
+                        MetadataFetchStatus.TRANSIENT_ERROR -> MetadataFetchResult.transient()
+                        MetadataFetchStatus.NO_MATCH -> MetadataFetchResult.noMatch()
+                    }
+                }
+            }
         }
-    }
 
-    suspend fun fetchAdditionalReviews(meta: MediaMetadata, request: CoverRequest?): ReviewFetchResult? =
+    suspend fun fetchBasic(request: CoverRequest): MediaMetadata? = fetchBasicDetailed(request).meta
+
+    override suspend fun searchCandidates(request: CoverRequest): List<MetadataCandidate> =
+        withContext(Dispatchers.IO) {
+            coroutineScope {
+                val doubanDeferred = async { safe { douban.searchManualCandidates(request) } }
+                val tmdbDeferred = async { safe { tmdb.searchManualCandidates(request) } }
+                MetadataCandidateMerger.merge(
+                    doubanDeferred.await().orEmpty(),
+                    tmdbDeferred.await().orEmpty(),
+                )
+            }
+        }
+
+    override suspend fun fetchCandidate(request: CoverRequest, candidate: MetadataCandidate): MediaMetadata? =
+        withContext(Dispatchers.IO) {
+            coroutineScope {
+                val doubanDeferred = async {
+                    candidate.doubanId?.let { id -> safe { douban.fetchManualCandidate(request, id) } }
+                }
+                val tmdbDeferred = async {
+                    val id = candidate.tmdbId ?: return@async null
+                    safe { tmdb.fetchManualCandidate(request, id, candidate.tmdbType ?: "movie") }
+                }
+                val merged = MetadataMerger.merge(
+                    request,
+                    doubanDeferred.await(),
+                    tmdbDeferred.await(),
+                    clock(),
+                ) ?: return@coroutineScope null
+                merged.copy(pinned = true)
+            }
+        }
+
+    override suspend fun fetchAdditionalReviews(meta: MediaMetadata, request: CoverRequest?): ReviewFetchResult? =
         douban.fetchAdditionalReviews(meta, request)
 
     /** 增量抓取下一页影评，供瀑布流浏览到末尾时追加。 */
-    suspend fun fetchMoreReviews(
+    override suspend fun fetchMoreReviews(
         meta: MediaMetadata,
         request: CoverRequest?,
         doubanStart: Int,
@@ -45,6 +87,7 @@ class CompositeMetadataFetcher(
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
+        coroutineContext.markFetchFailure()
         null
     }
 }

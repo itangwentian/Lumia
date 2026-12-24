@@ -8,8 +8,13 @@ import com.dlna.tvplayer.ui.home.CoverSearchParsing
 import com.dlna.tvplayer.ui.home.DoubanMovieSearch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
+import kotlin.math.log10
 
 internal data class DoubanSubject(
     val id: String,
@@ -77,6 +82,90 @@ class DoubanMetadataFetcher(
     suspend fun fetchBasic(request: CoverRequest): MediaMetadata? = withContext(Dispatchers.IO) {
         val resolved = resolveDetail(request) ?: return@withContext null
         buildMetadata(request, resolved.first, resolved.second, includeReviews = false)
+    }
+
+    /** 手动更新时列出豆瓣检索到的同名候选（带详情中的原名/年份），供用户选择并固定。 */
+    suspend fun searchManualCandidates(request: CoverRequest): List<MetadataCandidate> = withContext(Dispatchers.IO) {
+        val queries = (listOf(request.title) + request.aliases)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(MAX_MANUAL_QUERIES)
+        val subjects = LinkedHashMap<String, DoubanSubject>()
+        for (query in queries) {
+            searchCandidates(query).forEach { subjects.putIfAbsent(it.id, it) }
+            if (subjects.size >= MAX_MANUAL_SUBJECTS) break
+        }
+        coroutineScope {
+            subjects.values.take(MAX_MANUAL_SUBJECTS).map { subject ->
+                async {
+                    val detail = try {
+                        fetchDetail(subject)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    buildManualCandidate(request, subject, detail)
+                }
+            }.awaitAll()
+        }.filterNotNull()
+            .sortedWith(compareByDescending<MetadataCandidate> { it.rank }.thenBy { it.year ?: Int.MAX_VALUE })
+    }
+
+    /** 按用户选定的豆瓣条目抓取、组装固定元数据（不抓取影评）。 */
+    suspend fun fetchManualCandidate(request: CoverRequest, doubanId: String): MediaMetadata? =
+        withContext(Dispatchers.IO) {
+            val subject = DoubanSubject(
+                id = doubanId,
+                title = "",
+                year = null,
+                coverUrl = null,
+                altTitle = null,
+                type = null,
+            )
+            val detail = fetchDetail(subject) ?: return@withContext null
+            if (detail.title.isBlank()) return@withContext null
+            buildMetadata(
+                request,
+                detail,
+                subject.copy(title = detail.title, year = detail.year),
+                includeReviews = false,
+            )
+        }
+
+    private fun buildManualCandidate(
+        request: CoverRequest,
+        subject: DoubanSubject,
+        detail: DoubanDetail?,
+    ): MetadataCandidate? {
+        val title = detail?.title?.trim()?.takeIf { it.isNotEmpty() } ?: subject.title.trim()
+        if (title.isEmpty()) return null
+        val names = buildList {
+            add(title)
+            detail?.titles?.let { addAll(it) }
+            add(subject.title)
+            subject.altTitle?.let { add(it) }
+        }.map { CoverSearchParsing.cleanText(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+        val strength = metadataCandidateTitleStrength(request, names)
+        if (strength < 5) return null
+        val year = detail?.year ?: subject.year
+        val original = pickOriginalTitle(title, detail?.titles.orEmpty() + listOfNotNull(subject.altTitle))
+        val yearScore = CoverMatcher.yearStrength(
+            CoverCandidate(title = title, year = year, url = "", altTitle = original),
+            request,
+        )
+        val confidence = log10(1.0 + (detail?.ratingCount ?: 0).coerceAtLeast(0)) +
+            (detail?.rating ?: 0.0).coerceAtLeast(0.0) / 10.0
+        return MetadataCandidate(
+            title = title,
+            originalTitle = original,
+            year = year,
+            doubanId = subject.id,
+            rank = strength * 100.0 + yearScore * 10.0 + confidence,
+        )
     }
 
     private suspend fun resolveDetail(request: CoverRequest): Pair<DoubanDetail, DoubanSubject>? {
@@ -343,14 +432,16 @@ class DoubanMetadataFetcher(
         subject: DoubanSubject,
     ): CandidateDecision {
         val year = detail.year ?: subject.year
-        if (request.year != null && year != null && abs(year - request.year) > 1) {
-            return CandidateDecision.REJECT
-        }
         val names = buildList {
             add(detail.title)
             addAll(detail.titles)
             add(subject.title)
             subject.altTitle?.let { add(it) }
+        }
+        // 片名本身包含年份（如 Reply 1988 被解析成片名 Reply + 年份 1988）时，年份不是发行年份。
+        val titleYearMatched = names.any { CoverMatcher.matchesTitleWithYear(it, request) }
+        if (!titleYearMatched && request.year != null && year != null && abs(year - request.year) > 1) {
+            return CandidateDecision.REJECT
         }
         val level = names.maxOfOrNull { CoverMatcher.matchLevel(it, request) } ?: CoverMatcher.MATCH_NONE
         if (level == CoverMatcher.MATCH_NONE) return CandidateDecision.REJECT
@@ -411,6 +502,7 @@ class DoubanMetadataFetcher(
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
+        coroutineContext.markFetchFailure()
         null
     }
 
@@ -422,6 +514,8 @@ class DoubanMetadataFetcher(
         const val MAX_REVIEW_COUNT = MediaMetadata.MAX_REVIEWS
         private const val RESULT_COUNT = 8
         private const val MAX_DETAIL_ATTEMPTS = 8
+        private const val MAX_MANUAL_QUERIES = 3
+        private const val MAX_MANUAL_SUBJECTS = 8
         private val HTML_SUBJECT = Regex(
             "<a[^>]+href=\"/movie/subject/(\\d+)/\"[^>]*>(.*?)</a>",
             setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),

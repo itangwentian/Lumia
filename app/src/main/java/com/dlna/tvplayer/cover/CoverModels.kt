@@ -55,6 +55,8 @@ data class CoverTarget(
     val albumArtUrl: String?,
     val thumbnailUrl: String?,
     val controlUrl: String? = null,
+    /** 影片元数据缓存键；封面成功时用于把该影片的连续未命中计数归零。 */
+    val titleKey: String? = null,
 )
 
 /** 获取流程的最终结果。 */
@@ -95,6 +97,11 @@ data class CoverAttemptLog(
     val success: Boolean,
     val reason: String?,
 )
+
+/** 封面成功（保存或已存在）后通知影片缓存键，使该影片的连续未命中计数归零。 */
+internal fun notifyCoverMatched(target: CoverTarget, onMatched: (String) -> Unit) {
+    target.titleKey?.let(onMatched)
+}
 
 internal fun sha256Hex(value: String): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))

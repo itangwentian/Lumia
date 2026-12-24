@@ -373,8 +373,10 @@ class MediaStore(private val db: SQLiteDatabase) {
             "device_id = ? AND parent_id = ? AND is_container = 0 " +
                 "AND resource_url IS NOT NULL AND resource_url != '' AND id != ?",
             arrayOf(current.deviceId.toString(), parentId, current.id.toString()),
-            "date IS NULL, date DESC, title ASC",
-        ).filter { resourceUrl == null || it.resourceUrl != resourceUrl }
+            null,
+        )
+            .filter { resourceUrl == null || it.resourceUrl != resourceUrl }
+            .sortedWith(FileNameOrder.comparatorOf { it.title })
     }
 
     /**
@@ -404,7 +406,7 @@ class MediaStore(private val db: SQLiteDatabase) {
             "device_id = ? AND parent_id = ? AND is_container = 0 " +
                 "AND resource_url IS NOT NULL AND resource_url != ''",
             arrayOf(current.deviceId.toString(), parentId),
-            "date IS NULL, date DESC, title ASC",
+            null,
         )
         val result = ArrayList<StoredMedia>(siblings.size + 1)
         val seenUrls = HashSet<String>()
@@ -425,12 +427,8 @@ class MediaStore(private val db: SQLiteDatabase) {
         }
         if (!placed) {
             result += current
-            result.sortWith(
-                compareBy<StoredMedia> { it.date == null }
-                    .thenByDescending { it.date ?: "" }
-                    .thenBy { it.title },
-            )
         }
+        result.sortWith(FileNameOrder.comparatorOf { it.title })
         return result
     }
 

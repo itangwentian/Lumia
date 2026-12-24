@@ -107,74 +107,74 @@ class MediaCacheTest {
     }
 
     @Test
-    fun `更新时保留豆瓣完全匹配项并清除失败与非豆瓣项`() {
+    fun `旧版本缓存键迁移为稳定键后仍可读并清理旧文件`() {
         val cache = cache()
-        val confirmedRequest = CoverRequest("捕风追影")
-        val doubanUrl = "https://img9.doubanio.com/view/photo/l_ratio_poster/public/p2924069675.jpg"
-        val confirmed = MediaMetadata(
-            key = confirmedRequest.cacheKey,
-            title = "捕风追影",
-            year = 2025,
-            coverUrl = doubanUrl,
-            intro = "澳门司警重组跟踪队。",
-            reviews = listOf(MediaReview(author = "影迷", content = "好看")),
-            doubanId = "36600459",
-            found = true,
+        val legacyKey = "v12:捕风追影#2025"
+        val stableKey = "捕风追影#2025"
+        assertTrue(
+            cache.writeMeta(
+                MediaMetadata(key = legacyKey, title = "捕风追影", year = 2025, intro = "旧简介", found = true),
+            ),
         )
-        val fallbackRequest = CoverRequest("流浪地球2", year = 2023)
-        val fallback = MediaMetadata(
-            key = fallbackRequest.cacheKey,
-            title = "流浪地球2",
-            year = 2023,
-            coverUrl = "https://img9.doubanio.com/view/photo/l_ratio_poster/public/p2886492021.jpg",
-            intro = "太阳即将毁灭。",
-            reviews = listOf(MediaReview(content = "震撼")),
-            doubanId = null,
-            found = true,
-        )
-        val failureRequest = CoverRequest("未知电影")
-        val failure = MediaMetadata.failure(failureRequest.cacheKey, "未知电影", null, 123L)
-        listOf(confirmed, fallback, failure).forEach { cache.writeMeta(it) }
-        cache.writeCover("url:$doubanUrl", byteArrayOf(4))
-        cache.writeCover("online:${confirmedRequest.cacheKey}", byteArrayOf(4))
-        cache.writeCover("online:${fallbackRequest.cacheKey}", byteArrayOf(5))
-        cache.writeCover("online:${failureRequest.cacheKey}", byteArrayOf(6))
-        cache.writeCover("url:https://dlna.local/art.jpg", byteArrayOf(7))
-        val repository = MediaMetadataRepository(cache)
+        assertTrue(cache.writeCover("online:$legacyKey", byteArrayOf(1, 2, 3)))
 
-        repository.clearUnstable(listOf(confirmedRequest, fallbackRequest, failureRequest))
+        val migrated = cache.readMeta(stableKey)
 
-        assertEquals(confirmed, cache.readMeta(confirmedRequest.cacheKey))
-        assertNotNull(cache.readCover("url:$doubanUrl"))
-        assertNotNull(cache.readCover("online:${confirmedRequest.cacheKey}"))
-        assertNull(cache.readMeta(fallbackRequest.cacheKey))
-        assertNull(cache.readMeta(failureRequest.cacheKey))
-        assertNull(cache.readCover("online:${fallbackRequest.cacheKey}"))
-        assertNull(cache.readCover("online:${failureRequest.cacheKey}"))
-        assertNull(cache.readCover("url:https://dlna.local/art.jpg"))
+        assertNotNull(migrated)
+        assertEquals(stableKey, migrated!!.key)
+        assertEquals("旧简介", migrated.intro)
+        assertArrayEquals(byteArrayOf(1, 2, 3), cache.readCover("online:$stableKey"))
+        val metaDir = java.io.File(tempFolder.root, "media_cache/meta")
+        val coverDir = java.io.File(tempFolder.root, "media_cache/covers")
+        assertEquals(1, metaDir.listFiles().orEmpty().count { it.name.endsWith(".json") })
+        assertEquals(1, coverDir.listFiles().orEmpty().size)
     }
 
     @Test
-    fun `确认项缺少豆瓣封面字节时清除旧兜底封面但保留元数据`() {
+    fun `迁移目标写入失败时保留旧文件并在下次重试`() {
         val cache = cache()
-        val request = CoverRequest("捕风追影")
-        val confirmed = MediaMetadata(
-            key = request.cacheKey,
-            title = "捕风追影",
-            year = 2025,
-            coverUrl = "https://img9.doubanio.com/view/photo/l_ratio_poster/public/p2924069675.jpg",
-            intro = "简介",
-            reviews = listOf(MediaReview(content = "短评")),
-            doubanId = "36600459",
-            found = true,
+        val legacyKey = "v12:测试片#2020"
+        val stableKey = "测试片#2020"
+        assertTrue(cache.writeMeta(MediaMetadata(key = legacyKey, title = "测试片", intro = "旧数据", found = true)))
+        // 用同名目录占住临时文件路径，模拟写入失败。
+        val target = java.io.File(java.io.File(tempFolder.root, "media_cache/meta"), fileNameOf(stableKey) + ".json.tmp")
+        assertTrue(target.mkdirs())
+
+        val first = cache.readMeta(stableKey)
+
+        assertNotNull(first)
+        assertEquals("旧数据", first!!.intro)
+        val legacyFiles = java.io.File(tempFolder.root, "media_cache/meta").listFiles().orEmpty()
+            .filter { it.isFile && it.name.endsWith(".json") }
+        assertEquals(1, legacyFiles.size)
+
+        // 移除占位目录后再次读取即可完成迁移。
+        assertTrue(target.delete())
+        assertEquals(stableKey, cache.readMeta(stableKey)?.key)
+        assertTrue(java.io.File(tempFolder.root, "media_cache/meta").listFiles().orEmpty().any { it.name.endsWith(".json") })
+    }
+
+    @Test
+    fun `同一片名有多个旧版本时优先迁移最近写入的一条`() {
+        val cache = cache()
+        val metaDir = java.io.File(tempFolder.root, "media_cache/meta").apply { mkdirs() }
+        assertTrue(
+            cache.writeMeta(MediaMetadata(key = "v11:多版本#2021", title = "多版本", intro = "旧", found = true)),
         )
-        cache.writeMeta(confirmed)
-        cache.writeCover("online:${request.cacheKey}", byteArrayOf(9))
+        java.io.File(metaDir, fileNameOf("v11:多版本#2021") + ".json").setLastModified(1_000L)
+        assertTrue(
+            cache.writeMeta(MediaMetadata(key = "v12:多版本#2021", title = "多版本", intro = "新", found = true)),
+        )
 
-        MediaMetadataRepository(cache).clearUnstable(listOf(request))
+        assertEquals("新", cache.readMeta("多版本#2021")?.intro)
+    }
 
-        assertEquals(confirmed, cache.readMeta(request.cacheKey))
-        assertNull(cache.readCover("online:${request.cacheKey}"))
+    private fun fileNameOf(key: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+        val hex = buildString(digest.size * 2) {
+            for (byte in digest) append("%02x".format(byte.toInt() and 0xFF))
+        }
+        return hex.take(40)
     }
 
     @Test
@@ -276,6 +276,33 @@ class MediaCacheTest {
         assertTrue(meta.isDetailReady())
         assertTrue(meta.isConfirmedExactMatch(request))
         assertTrue(!meta.copy(aliases = emptyList()).isConfirmedExactMatch(request))
+    }
+
+    @Test
+    fun `片名自带年份的剧集缓存接受正确剧集并淘汰误配的同名电影`() {
+        val request = CoverRequest("Reply", year = 1988, episode = 1)
+        val wrongMovie = MediaMetadata(
+            key = request.cacheKey,
+            title = "Reply",
+            year = 2022,
+            tmdbId = 929303,
+            tmdbType = "movie",
+            found = true,
+        )
+        val correctSeries = MediaMetadata(
+            key = request.cacheKey,
+            title = "请回答1988",
+            aliases = listOf("응답하라 1988", "Reply 1988"),
+            year = 2015,
+            tmdbId = 64010,
+            tmdbType = "tv",
+            found = true,
+        )
+
+        assertTrue(!wrongMovie.isAccurateForRequest(request))
+        assertTrue(correctSeries.isAccurateForRequest(request))
+        val chineseRequest = CoverRequest("请回答", year = 1988, episode = 10)
+        assertTrue(correctSeries.isAccurateForRequest(chineseRequest))
     }
 
     @Test

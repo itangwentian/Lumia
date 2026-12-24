@@ -940,6 +940,7 @@ class DetailActivity : ComponentActivity() {
             directoryTitles = container.mediaStore.directoryTitles(media.deviceId),
             directoryParents = container.mediaStore.directoryParents(media.deviceId),
             controlUrl = device.controlUrl,
+            titleKey = CoverQuery.fromTitle(media.title, media.durationMs)?.cacheKey,
         )
     }
 

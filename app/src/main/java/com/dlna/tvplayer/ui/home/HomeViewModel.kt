@@ -14,6 +14,7 @@ import com.dlna.tvplayer.data.StoredMedia
 import com.dlna.tvplayer.dlna.DeviceRepository
 import com.dlna.tvplayer.dlna.DlnaDevice
 import com.dlna.tvplayer.library.MediaScanner
+import com.dlna.tvplayer.metadata.MetadataCandidate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -78,7 +79,17 @@ data class HomeUiState(
 sealed class HomeEvent {
     data class Message(val text: String) : HomeEvent()
     data class OpenLibrary(val device: DlnaDevice) : HomeEvent()
+
+    /** 手动更新命中多个候选：交由界面弹出菜单，用户选择后固定该结果。 */
+    data class ChooseCandidate(
+        val media: StoredMedia,
+        val action: ManualUpdateAction,
+        val candidates: List<MetadataCandidate>,
+    ) : HomeEvent()
 }
+
+/** 用户手动发起的更新类型：更新封面或更新元数据。 */
+enum class ManualUpdateAction { COVER, METADATA }
 
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -125,6 +136,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private var coverBatchJob: Job? = null
     /** 可见项封面优先级提升节流：避免绑定/滚动时对同一影片重复入队。 */
     private val visibleCoverRequestedAt = HashMap<Long, Long>()
+    /** 正在搜索候选或应用选择结果的媒体 id（主线程访问），避免重复发起手动更新。 */
+    private val manualSearching = HashSet<Long>()
 
     init {
         viewModelScope.launch {
@@ -235,26 +248,47 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     .mapNotNull { CoverQuery.fromTitle(it.title, it.durationMs) }
                     .distinctBy { it.cacheKey }
                     .filter { backfillAttempted.add(it.cacheKey) }
-                    .map { it to (it.cacheKey in localCoverKeys) }
-                    .filter { (request, hasLocalCover) ->
+                    .map { request ->
+                        val hasLocalCover = request.cacheKey in localCoverKeys
+                        Triple(request, hasLocalCover, container.mediaMetadata.hasInaccurateCache(request))
+                    }
+                    .filter { (request, hasLocalCover, _) ->
                         container.mediaMetadata.needsFetch(request, hasLocalCover)
                     }
             }
             if (missing.isEmpty()) return@launch
             val semaphore = Semaphore(METADATA_REFRESH_CONCURRENCY)
             coroutineScope {
-                missing.forEach { (request, hasLocalCover) ->
+                missing.forEach { (request, hasLocalCover, replacedInaccurate) ->
                     launch {
                         val updated = semaphore.withPermit {
                             withContext(Dispatchers.IO) {
                                 container.mediaMetadata.fetchIfMissing(request, hasLocalCover)
                             }
                         }
-                        if (updated) requestMetaRefresh(request.cacheKey)
+                        if (updated) {
+                            requestMetaRefresh(request.cacheKey)
+                            // 旧串片缓存被纠正后，已保存的旧封面也要按新元数据重新获取。
+                            if (replacedInaccurate) refreshCoversForTitleKey(request.cacheKey, videos)
+                        }
                     }
                 }
             }
             flushMetaRefresh()
+        }
+    }
+
+    /** 元数据纠错后按缓存键找到对应视频并刷新封面；同一封面键只提交一次。 */
+    private suspend fun refreshCoversForTitleKey(titleKey: String, videos: List<StoredMedia>) {
+        val seen = HashSet<String>()
+        for (media in videos) {
+            val request = CoverQuery.fromTitle(media.title, media.durationMs) ?: continue
+            if (request.cacheKey != titleKey) continue
+            val resolved = coverTargets[media.id]
+                ?: withContext(Dispatchers.IO) { resolveCoverTarget(media) }?.also { coverTargets[media.id] = it }
+                ?: continue
+            if (!seen.add(resolved.second.mediaKey)) continue
+            container.coverEngine.enqueueUpdate(resolved.second)
         }
     }
 
@@ -276,19 +310,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _patches.tryEmit(HomeListPatch.MetaVersions(updates))
     }
 
-    /** 选项菜单“更新当前视频元数据”：清除该影片的缓存并重新获取封面与影视信息。 */
+    /** 选项菜单“更新当前视频元数据”：搜索候选并让用户确认，结果固定直到下次手动更新。 */
     fun refreshMetadata(media: StoredMedia) {
-        val request = CoverQuery.fromTitle(media.title, media.durationMs) ?: return
-        viewModelScope.launch {
-            _events.tryEmit(
-                HomeEvent.Message(
-                    getApplication<Application>().getString(R.string.home_update_meta_current_started),
-                ),
-            )
-            withContext(Dispatchers.IO) { container.mediaMetadata.refresh(request) }
-            pendingMetaKeys += request.cacheKey
-            flushMetaRefresh()
-        }
+        startManualUpdate(media, ManualUpdateAction.METADATA)
     }
 
     /** 选项菜单“移除该条播放记录”：删除该影片的观看进度，由观看记录变更通知触发刷新首页继续观看。 */
@@ -299,55 +323,141 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 选项菜单/长按菜单「更新封面」：跳过缓存命中判断强制刷新，保留旧图直到新图提交成功。
+     * 选项菜单/长按菜单「更新封面」：搜索候选并让用户确认，结果固定直到下次手动更新。
      * 更新中禁用重复点击；成功后仅刷新当前卡片，失败/重复时按是否有旧图提示。
      */
     fun refreshCover(media: StoredMedia) {
+        startManualUpdate(media, ManualUpdateAction.COVER)
+    }
+
+    /**
+     * 手动更新入口：先搜索候选；没有候选提示保留原内容，唯一候选直接应用，
+     * 多个候选由界面弹出菜单展示《片名》（英文名）年份供用户选择。
+     */
+    private fun startManualUpdate(media: StoredMedia, action: ManualUpdateAction) {
         val app = getApplication<Application>()
-        if (media.id in _uiState.value.coversUpdating) return
-        _uiState.update { it.copy(coversUpdating = it.coversUpdating + media.id) }
-        _events.tryEmit(HomeEvent.Message(app.getString(R.string.cover_update_started)))
+        val request = CoverQuery.fromTitle(media.title, media.durationMs) ?: return
+        if (!manualSearching.add(media.id)) return
+        if (action == ManualUpdateAction.COVER) {
+            if (media.id in _uiState.value.coversUpdating) {
+                manualSearching.remove(media.id)
+                return
+            }
+            _uiState.update { it.copy(coversUpdating = it.coversUpdating + media.id) }
+            _events.tryEmit(HomeEvent.Message(app.getString(R.string.cover_update_started)))
+        } else {
+            _events.tryEmit(HomeEvent.Message(app.getString(R.string.home_update_meta_current_started)))
+        }
         viewModelScope.launch {
             try {
-                val resolved = coverTargets[media.id]
-                    ?: withContext(Dispatchers.IO) { resolveCoverTarget(media) }
-                if (resolved == null) {
-                    val hasOld = (_uiState.value.covers[media.id]?.version ?: 0) > 0
-                    _events.tryEmit(
-                        HomeEvent.Message(
-                            app.getString(
-                                if (hasOld) R.string.cover_update_failed_keep else R.string.cover_unavailable,
-                            ),
-                        ),
-                    )
-                    return@launch
+                val candidates = withContext(Dispatchers.IO) {
+                    container.mediaMetadata.findCandidates(request)
                 }
-                val (key, target) = resolved
-                coverTargets[media.id] = resolved
-                when (val outcome = container.coverEngine.updateCover(target)) {
-                    is CoverOutcome.Success -> {
-                        applyCoverForMedia(media.id, key, outcome.record.version)
-                        _events.tryEmit(HomeEvent.Message(app.getString(R.string.cover_updated)))
-                    }
-
-                    is CoverOutcome.NoDifferentFrame -> _events.tryEmit(
-                        HomeEvent.Message(app.getString(R.string.cover_no_different)),
+                when {
+                    candidates.isEmpty() -> _events.tryEmit(
+                        HomeEvent.Message(app.getString(R.string.manual_match_empty)),
                     )
 
-                    is CoverOutcome.Failure -> {
-                        val hasOld = outcome.hadPrevious ||
-                            (_uiState.value.covers[media.id]?.version ?: 0) > 0
-                        _events.tryEmit(
-                            HomeEvent.Message(
-                                app.getString(
-                                    if (hasOld) R.string.cover_update_failed_keep else R.string.cover_unavailable,
-                                ),
-                            ),
-                        )
-                    }
+                    candidates.size == 1 -> applyCandidateInternal(media, action, request, candidates.first())
+
+                    else -> _events.tryEmit(HomeEvent.ChooseCandidate(media, action, candidates))
                 }
             } finally {
-                _uiState.update { it.copy(coversUpdating = it.coversUpdating - media.id) }
+                manualSearching.remove(media.id)
+                if (action == ManualUpdateAction.COVER) {
+                    _uiState.update { it.copy(coversUpdating = it.coversUpdating - media.id) }
+                }
+            }
+        }
+    }
+
+    /** 用户从候选菜单选定后调用：固定该候选的元数据并刷新对应封面。 */
+    fun applyManualCandidate(media: StoredMedia, action: ManualUpdateAction, candidate: MetadataCandidate) {
+        val request = CoverQuery.fromTitle(media.title, media.durationMs) ?: return
+        if (!manualSearching.add(media.id)) return
+        if (action == ManualUpdateAction.COVER) {
+            if (media.id in _uiState.value.coversUpdating) {
+                manualSearching.remove(media.id)
+                return
+            }
+            _uiState.update { it.copy(coversUpdating = it.coversUpdating + media.id) }
+        }
+        viewModelScope.launch {
+            try {
+                applyCandidateInternal(media, action, request, candidate)
+            } finally {
+                manualSearching.remove(media.id)
+                if (action == ManualUpdateAction.COVER) {
+                    _uiState.update { it.copy(coversUpdating = it.coversUpdating - media.id) }
+                }
+            }
+        }
+    }
+
+    private suspend fun applyCandidateInternal(
+        media: StoredMedia,
+        action: ManualUpdateAction,
+        request: CoverRequest,
+        candidate: MetadataCandidate,
+    ) {
+        val app = getApplication<Application>()
+        val chosen = withContext(Dispatchers.IO) {
+            container.mediaMetadata.applyCandidate(request, candidate)
+        }
+        if (chosen == null) {
+            _events.tryEmit(HomeEvent.Message(app.getString(R.string.manual_match_failed_keep)))
+            return
+        }
+        pendingMetaKeys += request.cacheKey
+        flushMetaRefresh()
+
+        val resolved = coverTargets[media.id]
+            ?: withContext(Dispatchers.IO) { resolveCoverTarget(media) }
+        if (resolved == null) {
+            val hasOld = (_uiState.value.covers[media.id]?.version ?: 0) > 0
+            val message = when {
+                action == ManualUpdateAction.METADATA -> R.string.home_update_meta_current_done
+                hasOld -> R.string.cover_update_failed_keep
+                else -> R.string.cover_unavailable
+            }
+            _events.tryEmit(HomeEvent.Message(app.getString(message)))
+            return
+        }
+        val (key, target) = resolved
+        coverTargets[media.id] = resolved
+        when (val outcome = container.coverEngine.updateCover(target)) {
+            is CoverOutcome.Success -> {
+                applyCoverForMedia(media.id, key, outcome.record.version)
+                val message = if (action == ManualUpdateAction.METADATA) {
+                    R.string.home_update_meta_current_done
+                } else {
+                    R.string.cover_updated
+                }
+                _events.tryEmit(HomeEvent.Message(app.getString(message)))
+            }
+
+            is CoverOutcome.NoDifferentFrame -> _events.tryEmit(
+                HomeEvent.Message(
+                    app.getString(
+                        if (action == ManualUpdateAction.METADATA) {
+                            R.string.home_update_meta_current_done
+                        } else {
+                            R.string.cover_no_different
+                        },
+                    ),
+                ),
+            )
+
+            is CoverOutcome.Failure -> {
+                val hasOld = outcome.hadPrevious ||
+                    (_uiState.value.covers[media.id]?.version ?: 0) > 0
+                val message = when {
+                    action == ManualUpdateAction.METADATA && !hasOld -> R.string.home_update_meta_current_done
+                    action == ManualUpdateAction.METADATA -> R.string.manual_cover_failed_meta_updated
+                    hasOld -> R.string.cover_update_failed_keep
+                    else -> R.string.cover_unavailable
+                }
+                _events.tryEmit(HomeEvent.Message(app.getString(message)))
             }
         }
     }
@@ -436,6 +546,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             directoryTitles = titles,
             directoryParents = parents,
             controlUrl = device.controlUrl,
+            titleKey = CoverQuery.fromTitle(media.title, media.durationMs)?.cacheKey,
         )
     }
 
@@ -662,7 +773,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 dirPathCache,
             ) ?: return
             val mediaKey = coverSnapshot.resolveMediaKey(identity)
-            val target = CoverTargets.targetOf(media, identity, mediaKey, device.controlUrl)
+            val target = CoverTargets.targetOf(
+                media = media,
+                identity = identity,
+                mediaKey = mediaKey,
+                controlUrl = device.controlUrl,
+                titleKey = CoverQuery.fromTitle(media.title, media.durationMs)?.cacheKey,
+            )
             targets[media.id] = mediaKey to target
             val version = coverSnapshot.version(mediaKey)
             covers[media.id] = MediaCoverRef(mediaKey, version)

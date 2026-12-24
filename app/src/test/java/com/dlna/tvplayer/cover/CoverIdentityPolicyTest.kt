@@ -20,12 +20,13 @@ class CoverIdentityPolicyTest {
         key: String,
         identity: CoverIdentity,
         version: Int = 1,
+        updatedAt: Long = 1000L,
     ) = CoverRecord(
         mediaKey = key,
         fileName = "cover.webp",
         source = CoverSource.VIDEO_FRAME,
         version = version,
-        updatedAt = 1000L,
+        updatedAt = updatedAt,
         samplePositionMs = null,
         width = 640,
         height = 360,
@@ -101,16 +102,30 @@ class CoverIdentityPolicyTest {
     }
 
     @Test
-    fun ambiguousMultipleMatchesFallBackToPrimary() {
+    fun multipleMatchingOldRecordsReuseMostRecentlyUpdated() {
         val incoming = identity(objectId = "new-object")
         val firstKey = CoverIdentityPolicy.primaryKey(incoming.deviceUdn, "old-a")
         val secondKey = CoverIdentityPolicy.primaryKey(incoming.deviceUdn, "old-b")
         val existing = listOf(
-            record(firstKey, identity(objectId = "old-a")),
-            record(secondKey, identity(objectId = "old-b")),
+            record(firstKey, identity(objectId = "old-a"), updatedAt = 1000L),
+            record(secondKey, identity(objectId = "old-b"), updatedAt = 2000L),
         )
         val key = CoverIdentityPolicy.resolve(incoming, existing)
-        assertEquals(CoverIdentityPolicy.primaryKey(incoming.deviceUdn, incoming.objectId), key)
+        assertEquals(secondKey, key)
+    }
+
+    @Test
+    fun stalePrimaryForDifferentContentStillReusesMatchingOldRecord() {
+        // 真实场景：MiniDLNA 重扫后 objectId 顺移，新 objectId 的主键记录还残留着下一部影片的封面。
+        val incoming = identity(objectId = "64$1$39", fileName = "恶人传", sizeBytes = 1315055397L, durationMs = 6592910L)
+        val primary = CoverIdentityPolicy.primaryKey(incoming.deviceUdn, incoming.objectId)
+        val oldKey = CoverIdentityPolicy.primaryKey(incoming.deviceUdn, "64$1$38")
+        val staleOther = identity(objectId = "64$1$39", fileName = "逍遥法外", sizeBytes = 1147450212L, durationMs = 8102836L)
+        val existing = listOf(
+            record(primary, staleOther),
+            record(oldKey, incoming.copy(objectId = "64$1$38")),
+        )
+        assertEquals(oldKey, CoverIdentityPolicy.resolve(incoming, existing))
     }
 
     @Test

@@ -69,6 +69,7 @@ class MainActivity : ComponentActivity() {
     private var hiddenContentLocked = false
     private var adultUnlockPresses = 0
     private var lastAdultUnlockPressAt = 0L
+    private var adultUnlockHintToast: Toast? = null
     private var pendingScrollToUnlocked = false
     private var lastBackPressAt = 0L
     /** 上次装配列表时使用的状态；用于跳过只影响状态栏的扫描进度更新，避免扫描期间反复重建整页。 */
@@ -275,24 +276,49 @@ class MainActivity : ComponentActivity() {
             isAtBottomFocusableRow()
 
     /**
-     * 列表底部快速连按 [ADULT_UNLOCK_PRESS_COUNT] 次下键即解锁隐藏分组，类似安卓连点版本号进入开发者模式；
+     * 列表底部快速连按 [ADULT_UNLOCK_HINT_PRESS_COUNT] 次下键先提示继续按，再多按
+     * [ADULT_UNLOCK_CONFIRM_PRESS_COUNT] 次才解锁隐藏分组，类似安卓开发者模式的开启动效；
      * 相邻两次点按间隔超过 [ADULT_UNLOCK_PRESS_INTERVAL_MS] 时重新计数。
      */
     private fun countAdultUnlockPress() {
         val now = SystemClock.uptimeMillis()
-        if (now - lastAdultUnlockPressAt > ADULT_UNLOCK_PRESS_INTERVAL_MS) adultUnlockPresses = 0
+        if (now - lastAdultUnlockPressAt > ADULT_UNLOCK_PRESS_INTERVAL_MS) {
+            adultUnlockPresses = 0
+            cancelAdultUnlockHint()
+        }
         lastAdultUnlockPressAt = now
         adultUnlockPresses++
-        if (adultUnlockPresses < ADULT_UNLOCK_PRESS_COUNT) return
+        val unlockPressCount = ADULT_UNLOCK_HINT_PRESS_COUNT + ADULT_UNLOCK_CONFIRM_PRESS_COUNT
+        if (adultUnlockPresses < unlockPressCount) {
+            // 达到提示次数后保持提示常显，覆盖后续继续点按的间隔。
+            if (adultUnlockPresses >= ADULT_UNLOCK_HINT_PRESS_COUNT) showAdultUnlockHint()
+            return
+        }
         adultUnlockPresses = 0
+        cancelAdultUnlockHint()
         hiddenContentLocked = false
         pendingScrollToUnlocked = true
         viewModel.unlockAdult()
         Toast.makeText(this, R.string.home_adult_unlocked, Toast.LENGTH_SHORT).show()
     }
 
+    private fun showAdultUnlockHint() {
+        adultUnlockHintToast?.cancel()
+        adultUnlockHintToast = Toast.makeText(
+            this,
+            R.string.home_adult_unlock_continue,
+            Toast.LENGTH_SHORT,
+        ).also { it.show() }
+    }
+
+    private fun cancelAdultUnlockHint() {
+        adultUnlockHintToast?.cancel()
+        adultUnlockHintToast = null
+    }
+
     private fun resetAdultUnlockPresses() {
         adultUnlockPresses = 0
+        cancelAdultUnlockHint()
     }
 
     /** 当前焦点若位于“继续观看”横排卡片上，返回对应条目。 */
@@ -544,9 +570,48 @@ class MainActivity : ComponentActivity() {
                     is HomeEvent.Message -> Toast.makeText(this@MainActivity, event.text, Toast.LENGTH_LONG).show()
                     is HomeEvent.OpenLibrary ->
                         LibraryActivity.start(this@MainActivity, event.device.udn, event.device.controlUrl)
+
+                    is HomeEvent.ChooseCandidate -> showCandidateMenu(event)
                 }
             }
         }
+    }
+
+    /**
+     * 手动更新命中多个匹配时的候选菜单：每项显示《片名》（英文名）年份，
+     * 选择后应用并固定该结果，直到用户再次手动更新；返回键直接关闭不改动原内容。
+     */
+    private fun showCandidateMenu(event: HomeEvent.ChooseCandidate) {
+        val content = layoutInflater.inflate(R.layout.dialog_options_menu, null)
+        content.findViewById<TextView>(R.id.options_menu_title).text = getString(R.string.manual_match_title)
+        val list = content.findViewById<LinearLayout>(R.id.options_menu_list)
+        val dialog = Dialog(this, R.style.Theme_TvPlayer_Dialog)
+        var firstRow: View? = null
+        event.candidates.forEach { candidate ->
+            val row = layoutInflater.inflate(R.layout.item_options_menu_row, list, false)
+            row.findViewById<TextView>(R.id.option_row_title).apply {
+                text = candidate.displayLabel()
+                maxLines = 2
+            }
+            row.setOnClickListener {
+                dialog.dismiss()
+                viewModel.applyManualCandidate(event.media, event.action, candidate)
+            }
+            list.addView(row)
+            if (firstRow == null) firstRow = row
+        }
+        dialog.setContentView(content)
+        dialog.setCanceledOnTouchOutside(true)
+        dialog.setOnKeyListener { _, keyCode, eventKey ->
+            if (keyCode == KeyEvent.KEYCODE_BACK && eventKey.action == KeyEvent.ACTION_UP) {
+                dialog.dismiss()
+                true
+            } else {
+                false
+            }
+        }
+        dialog.setOnShowListener { firstRow?.requestFocus() }
+        dialog.show()
     }
 
     private fun render(state: HomeUiState) {
@@ -719,8 +784,9 @@ class MainActivity : ComponentActivity() {
         const val REQUEST_LOCAL_NETWORK = 1001
         const val KEY_SCROLL_POSITION = "scroll_position"
 
-        /** 列表底部连按几次下键解锁隐藏视频。 */
-        const val ADULT_UNLOCK_PRESS_COUNT = 5
+        /** 列表底部连按几次下键后提示“继续按开启”，实际解锁还需再按的确认次数。 */
+        const val ADULT_UNLOCK_HINT_PRESS_COUNT = 8
+        const val ADULT_UNLOCK_CONFIRM_PRESS_COUNT = 4
 
         /** 相邻两次点按的最大间隔，超过即重新计数。 */
         const val ADULT_UNLOCK_PRESS_INTERVAL_MS = 1000L

@@ -11,7 +11,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
+import kotlin.math.log10
 
 internal data class TmdbSearchItem(
     val id: Int,
@@ -367,13 +369,79 @@ internal fun tmdbTitleMatchLevel(request: CoverRequest, detail: TmdbDetail): Int
     return names.maxOfOrNull { CoverMatcher.matchLevel(it, request) } ?: CoverMatcher.MATCH_NONE
 }
 
+/**
+ * TMDB 搜索条目的片名匹配强度：本地化结果主标题是译名、原名与请求片名精确一致时，
+ * 与主标题精确命中同权，避免同名冷门新片仅因主标题恰好等于查询词而被排到前面。
+ */
+internal fun tmdbTitleStrength(item: TmdbSearchItem, request: CoverRequest): Int {
+    val candidate = CoverCandidate(
+        title = item.title,
+        year = item.year,
+        url = "",
+        altTitle = item.originalTitle,
+    )
+    val strength = CoverMatcher.titleStrength(candidate, request)
+    if (strength >= 10) return strength
+    val targets = (listOf(request.title) + request.aliases)
+        .map { CoverMatcher.normalizeTitle(it) }
+        .filter { it.isNotEmpty() }
+        .toSet()
+    val exact = listOfNotNull(item.title, item.originalTitle)
+        .map { CoverMatcher.normalizeTitle(it) }
+        .any { it.isNotEmpty() && it in targets }
+    return if (exact) 10 else strength
+}
+
+/** 排名并列时的决胜分：真实热度与票数，票数取对数避免极值主导。 */
+private fun tmdbPopularityTieBreak(item: TmdbSearchItem): Double {
+    val popularity = (item.popularity ?: 0.0).coerceIn(0.0, 200.0)
+    val votes = (item.ratingCount ?: 0).coerceAtLeast(0)
+    return (popularity + log10(1.0 + votes) * 10.0) / 10.0
+}
+
+/** 同名候选择优分：票数、热度与评分综合，用于无年份时在多个精确同名候选中挑选。 */
+internal fun tmdbCandidateConfidence(item: TmdbSearchItem, detail: TmdbDetail): Double {
+    val votes = (detail.ratingCount ?: item.ratingCount ?: 0).coerceAtLeast(0)
+    val popularity = (item.popularity ?: 0.0).coerceAtLeast(0.0)
+    val rating = (detail.rating ?: item.rating ?: 0.0).coerceAtLeast(0.0)
+    return log10(1.0 + votes) * 10.0 + popularity + rating
+}
+
+/** 请求无年份且存在多个同名精确候选时，需要看完本轮候选再择优，不能拿到首个就接受。 */
+internal fun shouldCompareTmdbCandidates(request: CoverRequest, items: List<TmdbSearchItem>): Boolean =
+    request.year == null && items.count { tmdbTitleStrength(it, request) >= 10 } > 1
+
+internal fun rankTmdbSearchItems(items: List<TmdbSearchItem>, request: CoverRequest): List<RankedItem> =
+    items.mapNotNull { item ->
+        val titleScore = tmdbTitleStrength(item, request)
+        if (titleScore < 5) return@mapNotNull null
+        val candidate = CoverCandidate(
+            title = item.title,
+            year = item.year,
+            url = "",
+            altTitle = item.originalTitle,
+        )
+        val yearScore = CoverMatcher.yearStrength(candidate, request)
+        val score = titleScore * 100.0 + yearScore * 10.0 + tmdbPopularityTieBreak(item)
+        RankedItem(item, titleScore, score)
+    }.sortedWith(compareByDescending<RankedItem> { it.score }.thenByDescending { it.item.popularity ?: 0.0 })
+
+internal data class RankedItem(val item: TmdbSearchItem, val titleScore: Int, val score: Double)
+
 internal fun decideTmdbCandidate(request: CoverRequest, detail: TmdbDetail): TmdbCandidateDecision {
     if (detail.title.isBlank() && detail.originalTitle.isNullOrBlank()) return TmdbCandidateDecision.REJECT
     val level = tmdbTitleMatchLevel(request, detail)
-    val yearConflict = request.year != null && detail.year != null &&
+    val names = buildList {
+        add(detail.title)
+        detail.originalTitle?.let { add(it) }
+        addAll(detail.aliases)
+    }
+    // 片名本身包含年份（如 Reply 1988 被解析成片名 Reply + 年份 1988）时，年份不是发行年份。
+    val titleYearMatched = names.any { CoverMatcher.matchesTitleWithYear(it, request) }
+    val yearConflict = !titleYearMatched && request.year != null && detail.year != null &&
         abs(detail.year - request.year) > 1
-    // 剧集文件名里的年份可能是单集播出年份，片名精确一致时不以年份硬拒绝。
-    if (yearConflict && !(request.isSeriesRequest && level == CoverMatcher.MATCH_EXACT)) {
+    // 剧集文件名里的年份可能是单集播出年份，仅剧集候选且片名精确一致时不以年份硬拒绝。
+    if (yearConflict && !(request.isSeriesRequest && detail.mediaType == "tv" && level == CoverMatcher.MATCH_EXACT)) {
         return TmdbCandidateDecision.REJECT
     }
     val durationConflict = detail.mediaType == "movie" &&
@@ -480,14 +548,21 @@ class TmdbMetadataFetcher(
     private var activeBaseUrl: String? = null
 
     suspend fun fetch(request: CoverRequest): MediaMetadata? {
-        if (!isConfigured) return null
+        if (!isConfigured) {
+            // 未配置凭据属于能力缺失而非"无匹配"，标记为临时故障，不计入缓存清理计数。
+            coroutineContext.markFetchFailure()
+            return null
+        }
         return withContext(Dispatchers.IO) {
             val mediaTypes = if (request.isSeriesRequest) listOf("tv", "movie") else listOf("movie", "tv")
             var fallback: TmdbDetail? = null
             var fallbackExact = false
             for (mediaType in mediaTypes) {
                 val candidates = search(mediaType, request)
-                for (item in candidates.take(MAX_DETAIL_ATTEMPTS)) {
+                val attempts = candidates.take(MAX_DETAIL_ATTEMPTS)
+                val compareExact = shouldCompareTmdbCandidates(request, attempts)
+                var bestAccepted: Pair<TmdbSearchItem, TmdbDetail>? = null
+                for (item in attempts) {
                     val detail = fetchDetail(item) ?: continue
                     when (decideTmdbCandidate(request, detail)) {
                         TmdbCandidateDecision.REJECT -> continue
@@ -495,14 +570,95 @@ class TmdbMetadataFetcher(
                             fallback = detail
                             fallbackExact = tmdbTitleMatchLevel(request, detail) == CoverMatcher.MATCH_EXACT
                         }
-                        TmdbCandidateDecision.ACCEPT -> return@withContext toMetadata(request, withEpisode(request, detail))
+                        TmdbCandidateDecision.ACCEPT -> {
+                            if (!compareExact) {
+                                return@withContext toMetadata(request, withEpisode(request, detail))
+                            }
+                            if (bestAccepted == null ||
+                                tmdbCandidateConfidence(item, detail) >
+                                tmdbCandidateConfidence(bestAccepted.first, bestAccepted.second)
+                            ) {
+                                bestAccepted = item to detail
+                            }
+                        }
                     }
+                }
+                bestAccepted?.let { (_, detail) ->
+                    return@withContext toMetadata(request, withEpisode(request, detail))
                 }
                 // 已有片名精确匹配的电影兜底时，不再转而匹配同名的其他剧集，避免把电影错配成剧集。
                 if (fallbackExact) break
             }
             // 片名精确同名但片长不符时继续寻找更吻合候选，全部不吻合才退回原结果，避免元数据完全缺失。
             fallback?.let { toMetadata(request, withEpisode(request, it)) }
+        }
+    }
+
+    /** 手动更新时列出 TMDB 检索到的同名候选（不按年份硬过滤，交由用户选择并固定）。 */
+    suspend fun searchManualCandidates(request: CoverRequest): List<MetadataCandidate> {
+        if (!isConfigured) return emptyList()
+        return withContext(Dispatchers.IO) {
+            val relaxed = request.copy(year = null)
+            val mediaTypes = if (request.isSeriesRequest) listOf("tv", "movie") else listOf("movie", "tv")
+            val collected = LinkedHashMap<String, Pair<MetadataCandidate, Double>>()
+            for (mediaType in mediaTypes) {
+                for (item in search(mediaType, relaxed)) {
+                    val strength = tmdbTitleStrength(item, request)
+                    if (strength < 5) continue
+                    val score = strength * 100.0 +
+                        CoverMatcher.yearStrength(
+                            CoverCandidate(
+                                title = item.title,
+                                year = item.year,
+                                url = "",
+                                altTitle = item.originalTitle,
+                            ),
+                            request,
+                        ) * 10.0 +
+                        tmdbPopularityTieBreak(item) +
+                        (item.rating ?: 0.0).coerceAtLeast(0.0) / 10.0
+                    val candidate = MetadataCandidate(
+                        title = item.title.trim().ifBlank { item.originalTitle.orEmpty().trim() },
+                        originalTitle = item.originalTitle?.trim()?.takeIf { it.isNotEmpty() },
+                        year = item.year,
+                        tmdbId = item.id,
+                        tmdbType = item.mediaType,
+                        rank = score,
+                    )
+                    if (candidate.title.isEmpty()) continue
+                    val key = "${item.mediaType}:${item.id}"
+                    val existing = collected[key]
+                    if (existing == null || score > existing.second) collected[key] = candidate to score
+                }
+                if (collected.size >= MAX_MANUAL_CANDIDATES) break
+            }
+            collected.values
+                .sortedByDescending { it.second }
+                .take(MAX_MANUAL_CANDIDATES)
+                .map { it.first }
+        }
+    }
+
+    /** 按用户选定的 TMDB 条目抓取、组装固定元数据。 */
+    suspend fun fetchManualCandidate(request: CoverRequest, tmdbId: Int, mediaType: String): MediaMetadata? {
+        if (!isConfigured) return null
+        return withContext(Dispatchers.IO) {
+            val item = TmdbSearchItem(
+                id = tmdbId,
+                mediaType = mediaType,
+                title = "",
+                originalTitle = null,
+                year = null,
+                overview = null,
+                posterPath = null,
+                backdropPath = null,
+                rating = null,
+                ratingCount = null,
+                popularity = null,
+            )
+            val detail = fetchDetail(item) ?: return@withContext null
+            if (detail.title.isBlank() && detail.originalTitle.isNullOrBlank()) return@withContext null
+            toMetadata(request, withEpisode(request, detail))
         }
     }
 
@@ -581,19 +737,7 @@ class TmdbMetadataFetcher(
     }
 
     private fun rankItems(items: List<TmdbSearchItem>, request: CoverRequest): List<RankedItem> =
-        items.mapNotNull { item ->
-            val candidate = CoverCandidate(
-                title = item.title,
-                year = item.year,
-                url = "",
-                altTitle = item.originalTitle,
-            )
-            val titleScore = CoverMatcher.titleStrength(candidate, request)
-            if (titleScore < 5) return@mapNotNull null
-            val yearScore = CoverMatcher.yearStrength(candidate, request)
-            val popularity = (item.popularity ?: 0.0).coerceIn(0.0, 200.0) / 100.0
-            RankedItem(item, titleScore, titleScore * 100 + yearScore * 10 + popularity)
-        }
+        rankTmdbSearchItems(items, request)
 
     private suspend fun fetchDetail(item: TmdbSearchItem): TmdbDetail? {
         var merged: TmdbDetail? = null
@@ -753,6 +897,7 @@ class TmdbMetadataFetcher(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                coroutineContext.markFetchFailure()
                 null
             }
             if (body != null) {
@@ -763,8 +908,6 @@ class TmdbMetadataFetcher(
         return null
     }
 
-    private data class RankedItem(val item: TmdbSearchItem, val titleScore: Int, val score: Double)
-
     companion object {
         const val API_BASE_URL = "https://api.tmdb.org/3"
         const val FALLBACK_API_BASE_URL = "https://api.themoviedb.org/3"
@@ -772,6 +915,7 @@ class TmdbMetadataFetcher(
         private const val MAX_SEARCH_QUERIES = 3
         private const val MAX_SEARCH_CANDIDATES = 6
         private const val MAX_DETAIL_ATTEMPTS = 3
+        private const val MAX_MANUAL_CANDIDATES = 8
         private val FALLBACK_LANGUAGES = listOf("zh-CN", "zh-TW", "en-US")
     }
 }

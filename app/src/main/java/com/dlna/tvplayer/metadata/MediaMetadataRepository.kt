@@ -12,15 +12,20 @@ import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 影视元数据仓库：内存 + 磁盘缓存、同一片名请求去重、抓取失败写入短期负缓存，
- * 避免首页每次启动或滚动都重复请求。手动“更新封面等meta信息”时只清除不稳定项，保留豆瓣完全匹配项。
+ * 影视元数据仓库：内存 + 磁盘缓存、同一片名请求去重。
+ *
+ * 持久化约定：
+ * - 抓取成功才写入/替换缓存；失败不得删除或覆盖已有可用数据。
+ * - 只有"确定性无匹配"才累加连续未命中计数，网络故障不计入；任一来源匹配成功即归零。
+ * - 本地缓存只在累计未命中达到阈值且从未成功匹配时由 [CacheMaintenance] 回收。
  */
 class MediaMetadataRepository(
     private val cache: MediaCache,
-    private val fetcher: CompositeMetadataFetcher = CompositeMetadataFetcher(),
+    private val fetcher: MetadataFetcher = CompositeMetadataFetcher(),
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val negativeTtlMs: Long = DEFAULT_NEGATIVE_TTL_MS,
+    private val missTracker: CacheMissTracker? = null,
 ) {
 
     private val memory = ConcurrentHashMap<String, MediaMetadata>()
@@ -52,27 +57,59 @@ class MediaMetadataRepository(
         return null
     }
 
-    /** 获取元数据：本地缓存命中直接返回；未命中时抓取并持久化（失败也写入负缓存）。 */
-    suspend fun getOrFetch(request: CoverRequest): MediaMetadata? {
-        peek(request)?.let { return it.takeIf { meta -> meta.found } }
+    /** 获取元数据：本地缓存命中直接返回；未命中时抓取并持久化。 */
+    suspend fun getOrFetch(request: CoverRequest): MediaMetadata? = fetch(request, force = false)
+
+    /** 强制重新抓取：成功才替换本地数据；失败保留旧数据并只记录未命中。 */
+    private suspend fun fetch(request: CoverRequest, force: Boolean): MediaMetadata? {
+        if (!force) peek(request)?.let { return it.takeIf { meta -> meta.found } }
         val mutex = locks.getOrPut(request.cacheKey) { Mutex() }
         return mutex.withLock {
             val cached = memory[request.cacheKey] ?: cache.readMeta(request.cacheKey)?.also {
                 memory[request.cacheKey] = it
             }
-            if (cached != null && isUsable(cached) && isUsableForRequest(cached, request)) {
+            if (!force && cached != null && isUsable(cached) && isUsableForRequest(cached, request)) {
                 return@withLock cached.takeIf { it.found }
             }
-            val fetched = attempt { fetcher.fetchBasic(request) }
-            val stored = fetched ?: MediaMetadata.failure(
-                key = request.cacheKey,
-                title = request.title,
-                year = request.year,
-                fetchedAt = clock(),
-            )
-            cache.writeMeta(stored)
-            memory[request.cacheKey] = stored
-            fetched
+            // 固定选择只能被新的手动选择替换，强制刷新/自动补全都不能覆盖。
+            if (cached != null && cached.pinned && isUsable(cached)) {
+                return@withLock cached.takeIf { it.found }
+            }
+            val result = try {
+                fetcher.fetchBasicDetailed(request)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                MetadataFetchResult.transient()
+            }
+            when (result.status) {
+                MetadataFetchStatus.MATCHED -> {
+                    val matched = result.meta ?: return@withLock null
+                    cache.writeMeta(matched)
+                    memory[request.cacheKey] = matched
+                    missTracker?.reset(request.cacheKey)
+                    matched
+                }
+
+                MetadataFetchStatus.NO_MATCH -> {
+                    missTracker?.recordMiss(request.cacheKey)
+                    // 已有可用数据时保留原样，只有本地没有任何可用条目才写负缓存。
+                    if (cached == null || !cached.found) {
+                        val negative = MediaMetadata.failure(
+                            key = request.cacheKey,
+                            title = request.title,
+                            year = request.year,
+                            fetchedAt = clock(),
+                        )
+                        cache.writeMeta(negative)
+                        memory[request.cacheKey] = negative
+                    }
+                    null
+                }
+
+                // 断网、超时等临时故障：不写负缓存、不计数，保留旧数据等待下次重试。
+                MetadataFetchStatus.TRANSIENT_ERROR -> null
+            }
         }
     }
 
@@ -152,62 +189,62 @@ class MediaMetadataRepository(
     /** 本地是否缺少封面或简介：没有可用条目或尚未达到进入介绍页条件时需要重新抓取。 */
     fun needsFetch(request: CoverRequest, hasLocalCover: Boolean = false): Boolean {
         val meta = peek(request) ?: return true
+        // 用户手动固定的选择不再被自动补全覆盖，只有再次手动更新才会更换。
+        if (meta.pinned) return false
         return !meta.isDetailReady(hasLocalCover)
     }
 
+    /** 本地是否存在与当前请求片名/年份不符的旧缓存（用于修正旧串片条目后同步刷新封面）。 */
+    fun hasInaccurateCache(request: CoverRequest): Boolean {
+        val meta = peek(request.cacheKey) ?: return false
+        return meta.found && !isUsableForRequest(meta, request)
+    }
+
+    /** 手动更新时搜索可选的同名候选（合并豆瓣与 TMDB）；失败时返回空列表。 */
+    suspend fun findCandidates(request: CoverRequest): List<MetadataCandidate> = try {
+        fetcher.searchCandidates(request)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        emptyList()
+    }
+
     /**
-     * 后台补全元数据：只处理缺少封面或简介的条目，
-     * 已有封面与简介的元数据保持不变；缺少的条目清除旧失败缓存后重新抓取。
+     * 应用用户手动选定的候选：抓取其元数据并写入固定标记，替换本地缓存。
+     * 失败返回 null 并保留原有缓存；成功后自动抓取不会再覆盖该条目。
+     */
+    suspend fun applyCandidate(request: CoverRequest, candidate: MetadataCandidate): MediaMetadata? {
+        val mutex = locks.getOrPut(request.cacheKey) { Mutex() }
+        return mutex.withLock {
+            val fetched = try {
+                fetcher.fetchCandidate(request, candidate)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } ?: return@withLock null
+            val pinned = fetched.copy(key = request.cacheKey, pinned = true)
+            cache.writeMeta(pinned)
+            memory[request.cacheKey] = pinned
+            missTracker?.reset(request.cacheKey)
+            pinned
+        }
+    }
+
+    /**
+     * 后台补全元数据：只处理缺少封面或简介的条目。
+     * 强制重新抓取但不清除旧数据：成功才替换，失败时旧元数据与封面保持不变。
      * 返回本次是否真的发起了抓取。
      */
     suspend fun fetchIfMissing(request: CoverRequest, hasLocalCover: Boolean = false): Boolean {
         if (!needsFetch(request, hasLocalCover)) return false
-        invalidate(request)
-        getOrFetch(request)
+        fetch(request, force = true)
         return true
     }
 
-    /** 手动“更新当前视频元数据”：清除该影片的本地缓存后重新抓取。 */
+    /** 手动“更新当前视频元数据”：强制重新抓取，成功才替换本地缓存。 */
     suspend fun refresh(request: CoverRequest) {
-        invalidate(request)
-        getOrFetch(request)
-    }
-
-    /** 丢弃单个条目的内存与磁盘缓存，供下次重新抓取。 */
-    private fun invalidate(request: CoverRequest) {
-        memory.remove(request.cacheKey)
-        cache.removeMeta(request.cacheKey)
-        cache.removeCover("online:${request.cacheKey}")
-    }
-
-    /** 清空内存与磁盘的封面/元数据缓存。 */
-    fun clear() {
-        memory.clear()
-        cache.clear()
-    }
-
-    /**
-     * 手动“更新封面等meta信息”：只保留与当前请求完全匹配的豆瓣元数据及其封面，
-     * 其余（负缓存、非豆瓣来源、片名/年份不完全一致、不完整条目）的封面与元数据全部清除，
-     * 供后续重新拉取。
-     */
-    fun clearUnstable(requests: List<CoverRequest>) {
-        memory.clear()
-        val requestsByKey = requests.associateBy { it.cacheKey }
-        val keepMeta = mutableSetOf<String>()
-        val keepCovers = mutableSetOf<String>()
-        cache.readAllMeta().forEach { meta ->
-            val request = requestsByKey[meta.key] ?: return@forEach
-            if (!meta.isConfirmedExactMatch(request)) return@forEach
-            keepMeta += meta.key
-            val coverUrl = meta.coverUrl?.takeIf { it.isNotBlank() } ?: return@forEach
-            val coverKey = "url:$coverUrl"
-            if (cache.readCover(coverKey) != null) {
-                keepCovers += coverKey
-                keepCovers += "online:${meta.key}"
-            }
-        }
-        cache.prune(keepMeta, keepCovers)
+        fetch(request, force = true)
     }
 
     private fun isUsable(meta: MediaMetadata): Boolean =
@@ -215,9 +252,12 @@ class MediaMetadataRepository(
 
     private fun isUsableForRequest(meta: MediaMetadata, request: CoverRequest): Boolean {
         if (!meta.found) return true
+        // 用户手动固定（可能刻意选择了与文件名不同的影片）时跳过片名校验。
+        if (meta.pinned) return true
         return meta.isAccurateForRequest(request)
     }
 
+    /** 影评补全失败时返回 null 并保留原有影评，不影响已缓存的元数据。 */
     private suspend fun <T : Any> attempt(block: suspend () -> T?): T? = try {
         block()
     } catch (e: CancellationException) {
@@ -237,12 +277,15 @@ class MediaMetadataRepository(
  * 外文片名与豆瓣本地化片名语言不同（如 Zootopia/疯狂动物城）时，按豆瓣来源与时长校验兜底。
  */
 internal fun MediaMetadata.isAccurateForRequest(request: CoverRequest): Boolean {
-    val level = (listOf(title) + aliases)
+    val names = listOf(title) + aliases
+    val level = names
         .maxOfOrNull { CoverMatcher.matchLevel(it, request) }
         ?: CoverMatcher.MATCH_NONE
-    if (request.year != null && year != null && kotlin.math.abs(year - request.year) > 1) {
-        // 剧集文件名年份可能是单集播出年份，片名精确一致时不以年份拒绝。
-        val seriesExact = request.isSeriesRequest && level == CoverMatcher.MATCH_EXACT
+    val titleYearMatched = names.any { CoverMatcher.matchesTitleWithYear(it, request) }
+    if (!titleYearMatched && request.year != null && year != null && kotlin.math.abs(year - request.year) > 1) {
+        // 剧集文件名年份可能是单集播出年份，仅剧集元数据片名精确一致时不以年份拒绝；
+        // 电影元数据（如片名为 Reply 的电影）不能因该兜底被误判为剧集缓存。
+        val seriesExact = request.isSeriesRequest && level == CoverMatcher.MATCH_EXACT && tmdbType != "movie"
         if (!seriesExact) return false
     }
     if (level == CoverMatcher.MATCH_EXACT) return true

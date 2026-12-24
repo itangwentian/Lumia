@@ -143,6 +143,12 @@ class PosterLoader(
     ): Bitmap? {
         val direct = load(url, targetWidth, targetHeight, priority)
         val request = CoverQuery.fromTitle(title, durationMs) ?: return direct
+        val pinned = metadataRepository?.peek(request)?.takeIf { it.pinned }
+        if (pinned != null) {
+            // 用户手动固定的影片优先使用所选封面，不用 DLNA 占位图或多站检索替换。
+            val coverUrl = pinned.coverUrl
+            return if (!coverUrl.isNullOrBlank()) load(coverUrl, targetWidth, targetHeight, priority) else direct
+        }
         if (direct != null) {
             // 已有 DLNA 封面时后台补齐元数据，供点击时决定是否进入介绍页。
             metadataRepository?.prefetch(request)
@@ -257,6 +263,8 @@ class PosterLoader(
                 }
             }
         }
+        // 固定选择缺少可用封面时不再用多站检索兜底，避免又换回错误影片。
+        if (meta?.pinned == true) return null
         // 2. 多站检索兜底
         return fetchFallback(request, diskKey, targetWidth, targetHeight)
     }

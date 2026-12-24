@@ -64,6 +64,7 @@ object CoverTargets {
         identity: CoverIdentity,
         mediaKey: String,
         controlUrl: String? = null,
+        titleKey: String? = null,
     ): CoverTarget = CoverTarget(
         mediaKey = mediaKey,
         identity = identity,
@@ -72,6 +73,7 @@ object CoverTargets {
         albumArtUrl = media.albumArtUrl,
         thumbnailUrl = media.thumbnailUrl,
         controlUrl = controlUrl,
+        titleKey = titleKey,
     )
 
     /** 解析稳定 mediaKey 并构造封面目标；缺少稳定身份时返回 null。 */
@@ -82,9 +84,10 @@ object CoverTargets {
         directoryTitles: Map<String, String>,
         directoryParents: Map<String, String>,
         controlUrl: String? = null,
+        titleKey: String? = null,
     ): Pair<String, CoverTarget>? {
         val identity = identityOf(media, deviceUdn, directoryTitles, directoryParents) ?: return null
         val mediaKey = coverStore.resolveMediaKey(identity)
-        return mediaKey to targetOf(media, identity, mediaKey, controlUrl)
+        return mediaKey to targetOf(media, identity, mediaKey, controlUrl, titleKey)
     }
 }

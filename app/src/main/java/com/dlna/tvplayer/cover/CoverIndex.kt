@@ -22,6 +22,9 @@ interface CoverIndex {
     fun failure(mediaKey: String): CoverFailure?
     fun recordFailure(failure: CoverFailure)
     fun clearFailure(mediaKey: String)
+
+    /** 删除累计失败次数达到阈值的退避记录；只用于长期无匹配的封面，不影响已保存封面。 */
+    fun deleteFailuresAtLeast(attempts: Int): Int
 }
 
 class SqliteCoverIndex(private val db: SQLiteDatabase) : CoverIndex {
@@ -170,6 +173,9 @@ class SqliteCoverIndex(private val db: SQLiteDatabase) : CoverIndex {
     override fun clearFailure(mediaKey: String) {
         db.delete(MediaSchema.TABLE_COVER_FAILURES, "media_key = ?", arrayOf(mediaKey))
     }
+
+    override fun deleteFailuresAtLeast(attempts: Int): Int =
+        db.delete(MediaSchema.TABLE_COVER_FAILURES, "attempts >= ?", arrayOf(attempts.toString()))
 
     private fun android.database.Cursor.toRecord(): CoverRecord {
         val source = CoverSource.fromName(getString(2)) ?: CoverSource.VIDEO_FRAME

@@ -1,12 +1,15 @@
 package com.dlna.tvplayer
 
 import android.content.Context
+import android.util.Log
 import com.dlna.tvplayer.cover.CoverEngine
 import com.dlna.tvplayer.cover.CoverStore
 import com.dlna.tvplayer.cover.SqliteCoverIndex
+import com.dlna.tvplayer.data.CacheMissStore
 import com.dlna.tvplayer.data.DeviceStore
 import com.dlna.tvplayer.data.MediaDatabase
 import com.dlna.tvplayer.data.MediaStore
+import com.dlna.tvplayer.data.SqliteCacheMissStore
 import com.dlna.tvplayer.data.SubtitleMediaKey
 import com.dlna.tvplayer.data.SubtitleOffsetStore
 import com.dlna.tvplayer.data.SubtitleStore
@@ -19,6 +22,8 @@ import com.dlna.tvplayer.dlna.NetworkMonitor
 import com.dlna.tvplayer.dlna.SsdpDiscovery
 import com.dlna.tvplayer.dlna.WifiMulticastLock
 import com.dlna.tvplayer.library.MediaScanner
+import com.dlna.tvplayer.metadata.CacheMaintenance
+import com.dlna.tvplayer.metadata.CacheMissTracker
 import com.dlna.tvplayer.metadata.MediaCache
 import com.dlna.tvplayer.metadata.MediaMetadataRepository
 import com.dlna.tvplayer.playback.AppPlaybackDependencies
@@ -68,16 +73,38 @@ class AppContainer(context: Context) {
             onlineFetcher = OnlineCoverFetcher(),
             scope = appScope,
             isPlaybackActive = { playback.state.value.mode != PlaybackMode.NONE },
+            onTitleMatched = { titleKey -> cacheMissTracker.reset(titleKey) },
         )
     }
 
     /** 封面原图与影视元数据的本地磁盘缓存。 */
     val mediaCache = MediaCache(java.io.File(appContext.filesDir, "media_cache"))
 
+    private val cacheMissStore: CacheMissStore = SqliteCacheMissStore(database.writableDatabase)
+
+    /** 缓存回收：只清理连续未命中达到阈值且从未成功匹配的条目。 */
+    val cacheMaintenance = CacheMaintenance(
+        cache = mediaCache,
+        misses = cacheMissStore,
+        scope = appScope,
+        purgeStaleCoverFailures = coverStore::purgeStaleFailures,
+        logger = { message -> Log.i("CacheMaintenance", message) },
+    )
+
+    val cacheMissTracker = CacheMissTracker(
+        store = cacheMissStore,
+        onThresholdReached = { cacheMaintenance.request() },
+    )
+
+    init {
+        cacheMaintenance.request()
+    }
+
     /** 多来源影视元数据（豆瓣 + TMDB 基础资料，豆瓣/猫眼影评）缓存与抓取仓库。 */
     val mediaMetadata = MediaMetadataRepository(
         cache = mediaCache,
         scope = appScope,
+        missTracker = cacheMissTracker,
     )
 
     /** 未配置 API Key 时返回 MissingKey 提示，不再回退离线调试字幕。 */

@@ -35,13 +35,13 @@ data class CoverRequest(
     val isSeriesRequest: Boolean get() = season != null || episode != null
 
     /**
-     * 元数据与封面缓存键。检索/校验规则升级后加版本前缀：避免继续命中旧源存下的
-     * 失败负缓存、错别字片名匹配到的同名旧片与小尺寸旧封面。
-     * v13：TMDB 域名切换、英文重音/“&”等价、上/下部分部匹配、英文别名与精确兜底防错配升级。
+     * 元数据与封面缓存键：片名 + 年份（剧集追加季/集）。
+     * 使用不含版本前缀的稳定键，避免检索规则升级后旧缓存不可达而等同于丢失；
+     * 数据结构变化由读取时的片名/年份校验与字段默认值兜底。
      */
     val cacheKey: String
         get() = buildString {
-            append("v13:").append(title).append('#').append(year ?: "")
+            append(title).append('#').append(year ?: "")
             if (isSeriesRequest) append("#tv").append(season ?: "").append('e').append(episode ?: "")
         }
 }
@@ -70,10 +70,11 @@ object CoverQuery {
     }
 
     private fun parseTitle(title: String, durationMs: Long?): CoverRequest? {
-        val normalized = Normalizer.normalize(title, Normalizer.Form.NFKC)
-            .replace(LEADING_BRACKETS, "")
-            .trim()
-        if (normalized.isEmpty()) return null
+        val rawNormalized = Normalizer.normalize(title, Normalizer.Form.NFKC).trim()
+        if (rawNormalized.isEmpty()) return null
+        val stripped = rawNormalized.replace(LEADING_BRACKETS, "").trim()
+        // 清洗前导方括号后若只剩扩展名或为空（整名均由方括号分组构成），保留原名交由解析器处理。
+        val normalized = if (isMeaningfulName(stripped)) stripped else rawNormalized
         val parsed = runCatching { SubtitleFileName.parse(normalized) }.getOrNull()
         val name = cleanTitle(parsed?.title.orEmpty().ifBlank { normalized })
         if (!isUsefulTitle(name)) return null
@@ -86,14 +87,21 @@ object CoverQuery {
             ?.takeIf { it > 0L }
             ?.let { (it / 60_000L).toInt() }
             ?.takeIf { it > 0 }
+        val episode = parsed?.episode
         return CoverRequest(
             title = name,
             year = parsed?.year,
             aliases = aliases,
             durationMinutes = durationMinutes,
-            season = parsed?.season,
-            episode = parsed?.episode,
+            // 只写集数（如 Ep01）未写季号时按第 1 季处理，才能补抓对应单集资讯。
+            season = parsed?.season ?: episode?.let { 1 },
+            episode = episode,
         )
+    }
+
+    private fun isMeaningfulName(text: String): Boolean {
+        val withoutExtension = SubtitleFileName.stripExtension(text).trim()
+        return withoutExtension.any { it.isLetterOrDigit() }
     }
 
     private fun cleanTitle(value: String): String =
@@ -408,10 +416,25 @@ internal object CoverMatcher {
         return abs(candidateMinutes - requestMinutes) > DURATION_TOLERANCE_MINUTES
     }
 
-    /** 规范化片名对请求的匹配级别：精确/别名/去季号 > 一字之差近似 > 不匹配。 */
+    /**
+     * 候选片名是否把请求年份包含在片名里（如 "Reply 1988"、"请回答1988" 被解析为
+     * 片名 "Reply"/"请回答" + 年份 1988）。命中时年份属于片名本身，不能当作发行年份做冲突判断。
+     */
+    fun matchesTitleWithYear(candidateTitle: String, request: CoverRequest): Boolean {
+        val year = request.year ?: return false
+        val base = baseTitle(candidateTitle)
+        if (base.isEmpty()) return false
+        return (listOf(request.title) + request.aliases).any { name ->
+            val target = normalizeTitle(name)
+            target.isNotEmpty() && base == target + year
+        }
+    }
+
+    /** 规范化片名对请求的匹配级别：精确/别名/去季号/片名含年份 > 一字之差近似 > 不匹配。 */
     fun matchLevel(candidateTitle: String, request: CoverRequest): Int {
         val base = baseTitle(candidateTitle)
         if (base.isEmpty()) return MATCH_NONE
+        if (matchesTitleWithYear(candidateTitle, request)) return MATCH_EXACT
         val targets = (listOf(request.title) + request.aliases)
             .map { baseTitle(it) }
             .filter { it.isNotEmpty() }
@@ -429,7 +452,10 @@ internal object CoverMatcher {
         if (targetNames.isEmpty()) return 0
         val primaryTarget = targetNames.first()
         val aliasTargets = targetNames.drop(1)
-        val targetBases = targetNames.map { SEASON_SUFFIX.replace(it, "") }
+        val yearTargets = request.year?.let { year ->
+            targetNames.map { it + year }.toSet()
+        } ?: emptySet()
+        val targetBases = (targetNames + yearTargets).map { SEASON_SUFFIX.replace(it, "") }
             .filter { it.isNotEmpty() }
             .toSet()
         val primary = strengthFor(
@@ -438,6 +464,7 @@ internal object CoverMatcher {
             primaryTarget = primaryTarget,
             aliasTargets = aliasTargets,
             targetNames = targetNames,
+            yearTargets = yearTargets,
             targetBases = targetBases,
         )
         val alt = candidate.altTitle?.let { altTitle ->
@@ -447,6 +474,7 @@ internal object CoverMatcher {
                 primaryTarget = primaryTarget,
                 aliasTargets = aliasTargets,
                 targetNames = targetNames,
+                yearTargets = yearTargets,
                 targetBases = targetBases,
             )
         } ?: 0
@@ -459,11 +487,13 @@ internal object CoverMatcher {
         primaryTarget: String,
         aliasTargets: List<String>,
         targetNames: List<String>,
+        yearTargets: Set<String>,
         targetBases: Set<String>,
     ): Int {
         if (name.isEmpty()) return 0
         if (name == primaryTarget) return if (isAlt) 9 else 10
         if (aliasTargets.contains(name)) return if (isAlt) 8 else 9
+        if (yearTargets.contains(name)) return if (isAlt) 9 else 10
         val base = SEASON_SUFFIX.replace(name, "")
         if (base.isNotEmpty()) {
             if (targetBases.contains(base)) return 8
@@ -480,6 +510,11 @@ internal object CoverMatcher {
 
     fun yearStrength(candidate: CoverCandidate, request: CoverRequest): Int {
         val requestYear = request.year ?: return 0
+        if (matchesTitleWithYear(candidate.title, request) ||
+            candidate.altTitle?.let { matchesTitleWithYear(it, request) } == true
+        ) {
+            return 0
+        }
         val candidateYear = candidate.year ?: return 0
         return when {
             candidateYear == requestYear -> 6

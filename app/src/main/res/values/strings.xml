@@ -24,6 +24,7 @@
     <string name="home_device_label_multiple">媒体源：%1$s（共 %2$d 台，点击切换）</string>
     <string name="home_select_device_title">选择媒体服务器</string>
     <string name="home_no_device">未连接媒体源</string>
+    <string name="home_adult_unlock_continue">继续按开启</string>
     <string name="home_adult_unlocked">已开启隐藏视频</string>
     <string name="home_exit_hint">再次按下返回键，退出应用</string>
     <string name="home_remaining">剩余 %1$s</string>
@@ -150,6 +151,11 @@
     <string name="cover_update_failed_keep">更新失败，已保留原封面</string>
     <string name="cover_unavailable">暂时无法获取封面</string>
     <string name="cover_no_different">未找到不同的封面</string>
+    <string name="home_update_meta_current_done">影视信息已更新</string>
+    <string name="manual_match_title">选择匹配的影片</string>
+    <string name="manual_match_empty">未找到匹配的影片，已保留原有内容</string>
+    <string name="manual_match_failed_keep">更新失败，已保留原有内容</string>
+    <string name="manual_cover_failed_meta_updated">影视信息已更新，封面获取失败，已保留原封面</string>
     <string name="detail_brand">CINENEST</string>
     <string name="detail_play_movie">▶　播放电影</string>
     <string name="detail_continue_play">▶　继续播放</string>
