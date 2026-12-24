@@ -85,4 +85,23 @@ class SubtitleFileNameTest {
         assertEquals("The Stage", query.title)
         assertEquals(2025, query.year)
     }
+
+    @Test
+    fun `集数缩写不作为扩展名剔除`() {
+        val query = SubtitleFileName.parse("胜者即是正义 Legal.High.Ep01")
+        assertEquals("胜者即是正义", query.title)
+        assertEquals(listOf("Legal High"), query.aliases)
+        assertEquals(1, query.episode)
+    }
+
+    @Test
+    fun `全方括号命名提取片名与季集并忽略发布组标签`() {
+        val query = SubtitleFileName.parse(
+            "[APPLE51320&KUNO-DIY][RAW][リーガル.ハイ2 2013 BD-BOX(Legal High2)][TV-ep01][BDRIP][1080P][X264-10bit_FLAC]",
+        )
+        assertEquals("リーガル ハイ", query.title)
+        assertEquals(2013, query.year)
+        assertEquals(2, query.season)
+        assertEquals(1, query.episode)
+    }
 }

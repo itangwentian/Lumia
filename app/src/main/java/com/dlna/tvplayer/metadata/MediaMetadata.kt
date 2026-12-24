@@ -82,6 +82,8 @@ data class MediaMetadata(
     val reviewsExhausted: Boolean = false,
     val fetchedAt: Long = 0L,
     val found: Boolean = true,
+    /** 用户手动从候选列表选定的元数据：固定使用该结果，自动抓取不再覆盖，直到下次手动更新。 */
+    val pinned: Boolean = false,
 ) {
     val isComplete: Boolean
         get() = isDetailReady() && reviews.any { it.content.isNotBlank() }
@@ -150,6 +152,7 @@ data class MediaMetadata(
             "reviewsExhausted" to reviewsExhausted,
             "fetchedAt" to fetchedAt,
             "found" to found,
+            "pinned" to pinned,
         ),
     )
 
@@ -237,6 +240,7 @@ data class MediaMetadata(
                     reviewsExhausted = root["reviewsExhausted"] as? Boolean ?: false,
                     fetchedAt = root.jsonDouble("fetchedAt")?.toLong() ?: 0L,
                     found = root["found"] as? Boolean ?: true,
+                    pinned = root["pinned"] as? Boolean ?: false,
                 )
             }.getOrNull()
         }

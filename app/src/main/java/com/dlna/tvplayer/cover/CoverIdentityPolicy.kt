@@ -32,19 +32,17 @@ object CoverIdentityPolicy {
         }
         val primary = primaryKey(identity.deviceUdn, identity.objectId)
         val byPrimary = existing.firstOrNull { it.mediaKey == primary }
-        if (byPrimary != null) {
-            if (!conflicts(byPrimary.identity, identity)) return primary
-            // 同一 ObjectID 指向了不同内容：不得复用旧封面。
-            val conflict = conflictKey(identity)
-            val existingConflict = existing.firstOrNull { it.mediaKey == conflict }
-            if (existingConflict != null && !conflicts(existingConflict.identity, identity)) return conflict
-            return conflict
-        }
-        // ObjectID 可能被重建：仅在身份字段完整且唯一匹配时复用旧键。
+        if (byPrimary != null && !conflicts(byPrimary.identity, identity)) return primary
+        // ObjectID 可能被重建或顺移：身份字段完整且内容一致时复用旧键。
+        // 同一内容存在多条历史记录时取最近更新的一条，避免重复抓取与封面丢失。
         val matches = existing.filter { record ->
             record.mediaKey != primary && confirmsSameContent(record.identity, identity)
         }
-        return if (matches.size == 1) matches.single().mediaKey else primary
+        matches.maxWithOrNull(
+            compareBy<CoverRecord> { it.updatedAt }.thenBy { it.version }.thenBy { it.mediaKey },
+        )?.let { return it.mediaKey }
+        // 主键记录指向了不同内容且没有可确认的旧封面：改用内容确认键，避免串图。
+        return if (byPrimary != null) conflictKey(identity) else primary
     }
 
     /** 同服务器下四项辅助信息完整一致且不冲突。 */

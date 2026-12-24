@@ -9,7 +9,10 @@ import java.io.File
 /** 表结构与版本常量，独立于 `SQLiteOpenHelper` 以便单元测试直接校验。 */
 object MediaSchema {
 
-    const val VERSION = 8
+    const val VERSION = 9
+
+    /** 同一影片连续未命中达到该次数且从未成功匹配时，才允许清理其本地缓存。 */
+    const val CACHE_MISS_CLEANUP_THRESHOLD = 50
 
     const val TABLE_DEVICES = "devices"
     const val TABLE_MEDIA = "media"
@@ -19,6 +22,7 @@ object MediaSchema {
     const val TABLE_DEVICE_SYNC = "device_sync"
     const val TABLE_COVERS = "covers"
     const val TABLE_COVER_FAILURES = "cover_failures"
+    const val TABLE_CACHE_MISSES = "cache_misses"
 
     /** 已确认生效的封面索引：媒体身份字段用于 object_id 重建后的辅助确认。 */
     val CREATE_COVERS: String = """
@@ -58,6 +62,19 @@ object MediaSchema {
             system_update_id TEXT
         )
     """.trimIndent()
+
+    /** 连续未命中计数：按影片缓存键持久化，跨进程与重启保留。 */
+    val CREATE_CACHE_MISSES: String = """
+        CREATE TABLE $TABLE_CACHE_MISSES (
+            title_key TEXT PRIMARY KEY,
+            miss_count INTEGER NOT NULL,
+            last_attempt_at INTEGER NOT NULL
+        )
+    """.trimIndent()
+
+    /** v9 升级只需新增未命中计数表；返回 null 表示该版本无需执行。 */
+    fun cacheMissMigration(oldVersion: Int): String? =
+        if (oldVersion < 9) CREATE_CACHE_MISSES else null
 
     /**
      * 观看记录以资源地址为真实身份：DLNA 的 object_id 会随服务端目录顺序变化而漂移，
@@ -143,6 +160,7 @@ object MediaSchema {
         CREATE_DEVICE_SYNC,
         CREATE_COVERS,
         CREATE_COVER_FAILURES,
+        CREATE_CACHE_MISSES,
         "CREATE INDEX idx_covers_device_file ON $TABLE_COVERS(device_udn, media_file_name)",
         "CREATE INDEX idx_media_parent ON $TABLE_MEDIA(device_id, parent_id)",
         "CREATE INDEX idx_media_title ON $TABLE_MEDIA(title)",
@@ -195,6 +213,9 @@ class MediaDatabase(context: Context) : SQLiteOpenHelper(
         }
         if (oldVersion < 8) {
             migrateDlnaThumbnailCovers(db)
+        }
+        if (oldVersion < 9) {
+            MediaSchema.cacheMissMigration(oldVersion)?.let(db::execSQL)
         }
     }
 

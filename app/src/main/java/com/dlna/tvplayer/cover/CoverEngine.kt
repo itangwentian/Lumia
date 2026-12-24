@@ -49,6 +49,8 @@ class CoverEngine(
     private val frameExtractor: FrameCoverExtractor = FrameCoverExtractor(),
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val random: () -> Random = { Random() },
+    /** 封面成功（或已存在）时回调影片缓存键，用于把连续未命中计数归零。 */
+    private val onTitleMatched: (String) -> Unit = {},
 ) {
 
     private val _updates = MutableSharedFlow<CoverUpdate>(extraBufferCapacity = 128)
@@ -95,6 +97,13 @@ class CoverEngine(
     suspend fun updateCover(target: CoverTarget): CoverOutcome {
         val deferred = submit(target, manual = true, priority = MANUAL_PRIORITY)
         return deferred.await()
+    }
+
+    /** 非阻塞刷新封面（元数据纠错后同步替换旧封面），由引擎 scope 托管。 */
+    fun enqueueUpdate(target: CoverTarget) {
+        scope.launch {
+            runCatching { updateCover(target) }
+        }
     }
 
     /** 某视频当前是否有进行中的任务（用于禁用重复点击与合并提示）。 */
@@ -190,6 +199,7 @@ class CoverEngine(
         when (result) {
             is PipelineOutcome.Saved -> {
                 store.clearFailure(key)
+                notifyCoverMatched(task.target, onTitleMatched)
                 _updates.tryEmit(CoverUpdate(key, result.record.version, result.record.source))
                 task.deferred.complete(
                     CoverOutcome.Success(key, result.record, result.totalMs, result.bytesRead),
@@ -197,6 +207,7 @@ class CoverEngine(
             }
 
             is PipelineOutcome.UpToDate -> {
+                notifyCoverMatched(task.target, onTitleMatched)
                 task.deferred.complete(CoverOutcome.Success(key, result.record, 0L, 0L))
             }
 
@@ -265,6 +276,7 @@ class CoverEngine(
             val previousSampleMs = previous?.first?.samplePositionMs
             val job = coroutineContext[Job]
             val cancellationCheck = { job?.isActive == false || isPlaybackActive() }
+            val request = CoverQuery.fromTitle(target.title, target.identity.durationMs)
 
             suspend fun commit(
                 processed: ProcessedCover,
@@ -327,12 +339,34 @@ class CoverEngine(
                 return commit(processed, source, null, attempts.toList())
             }
 
+            // 用户手动固定的候选：直接使用该候选的封面，不回退 DLNA/多站检索，避免固定后又被换回错误封面。
+            val pinnedMeta = if (request == null) {
+                null
+            } else {
+                try {
+                    metadataRepository.peek(request)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+            }?.takeIf { it.pinned }
+            if (pinnedMeta != null) {
+                val url = pinnedMeta.coverUrl?.takeIf { it.isNotBlank() }
+                if (url == null) {
+                    attempts += CoverAttemptLog(key, CoverSource.ONLINE_METADATA.name, 0, 0, false, "pinned_no_cover")
+                    return finishFailure(startedAt, totalBytes, attempts, hadPrevious, "pinned_no_cover")
+                }
+                val outcome = tryRemoteImage(CoverSource.ONLINE_METADATA, url, false, onlineHeaders())
+                if (outcome is PipelineOutcome.Saved) return outcome
+                return finishFailure(startedAt, totalBytes, attempts, hadPrevious, "pinned_cover_failed")
+            }
+
             // 阶段 1：DLNA albumArtURI
             val lanHeaders = mapOf("User-Agent" to COVER_USER_AGENT, "Accept" to "image/*,*/*;q=0.8")
             tryRemoteImage(CoverSource.DLNA_ALBUM_ART, target.albumArtUrl, true, lanHeaders)?.let { return it }
 
             // 阶段 2：在线影视海报（仅发送片名/年份/时长等影视信息）
-            val request = CoverQuery.fromTitle(target.title, target.identity.durationMs)
             if (request != null) {
                 val onlineStart = clock()
                 val meta = try {

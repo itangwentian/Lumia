@@ -2,6 +2,7 @@ package com.dlna.tvplayer.ui.home
 
 import com.dlna.tvplayer.data.AdultDirectory
 import com.dlna.tvplayer.data.ContinueItem
+import com.dlna.tvplayer.data.FileNameOrder
 import com.dlna.tvplayer.data.PlaylistDirectoryPolicy
 import com.dlna.tvplayer.data.StoredMedia
 import com.dlna.tvplayer.data.WatchStore
@@ -60,7 +61,7 @@ object HomeListBuilder {
     private const val ROOT_DIRECTORY_TITLE = "根目录"
     private const val UNKNOWN_DIRECTORY_TITLE = "未分类"
     /** 分组影片数不超过该值即视为小分组，需要向上合并。 */
-    private const val SMALL_GROUP_MAX_VIDEOS = 5
+    private const val SMALL_GROUP_MAX_VIDEOS = 4
 
     /** 目录名命中即视为文件夹浏览入口容器（忽略大小写与首尾空白），不作为分组标题的一级。 */
     private val BROWSE_FOLDERS_ENTRY_TITLES = setOf("browse folders", "browse folder")
@@ -179,7 +180,7 @@ object HomeListBuilder {
      * 直到达到数量或没有上级目录，分组标题为从顶级目录到最终合并级目录的完整路径（用 " - " 拼接）；
      * 顶层目录与根目录不再向根容器合并。
      * 成人隐藏目录只在隐藏子树内向上合并，不并入普通目录分组。
-     * 组顺序按影片原排序首次出现，组内保持原排序；每个视频只出现一次。
+     * 组顺序按影片原排序首次出现，组内按文件名自然升序（数字按数值比较）；每个视频只出现一次。
      */
     fun directoryGroups(state: HomeUiState): List<DirectoryGroup> {
         val videos = homeVideos(state.allVideos, state.directoryTitles, state.directoryParents)
@@ -244,7 +245,7 @@ object HomeListBuilder {
             DirectoryGroup(
                 key = "header-dir-$key",
                 title = directoryGroupTitle(state, key),
-                videos = videos,
+                videos = videos.sortedWith(FileNameOrder.comparatorOf { it.title }),
                 hidden = isHiddenDirectoryKey(state.directoryTitles, state.directoryParents, key),
             )
         }.sortedBy { it.hidden }

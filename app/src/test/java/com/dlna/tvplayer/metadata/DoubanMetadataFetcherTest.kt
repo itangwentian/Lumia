@@ -254,6 +254,53 @@ class DoubanMetadataFetcherTest {
     }
 
     @Test
+    fun `片名自带年份的剧集接受正确条目并拒绝同名电影`() {
+        val fetcher = DoubanMetadataFetcher()
+        fun detail(title: String, titles: List<String>, year: Int, durations: String?) = DoubanDetail(
+            id = "26302614",
+            title = title,
+            titles = titles,
+            year = year,
+            coverUrl = null,
+            intro = null,
+            rating = null,
+            ratingCount = null,
+            genres = emptyList(),
+            directors = emptyList(),
+            actors = emptyList(),
+            countries = emptyList(),
+            pubdate = null,
+            durations = durations,
+        )
+        val request = CoverRequest("Reply", year = 1988, episode = 1, durationMinutes = 88)
+        val series = DoubanSubject("26302614", "请回答1988", 2015, null, null, "tv")
+        val movie = DoubanSubject("999999", "Reply", 2022, null, null, "movie")
+
+        assertEquals(
+            DoubanMetadataFetcher.CandidateDecision.ACCEPT,
+            fetcher.decideCandidate(
+                request,
+                detail("请回答1988", listOf("응답하라 1988", "Reply 1988"), 2015, "90分钟"),
+                series,
+            ),
+        )
+        assertEquals(
+            DoubanMetadataFetcher.CandidateDecision.REJECT,
+            fetcher.decideCandidate(request, detail("Reply", emptyList(), 2022, "95分钟"), movie),
+        )
+
+        val chineseRequest = CoverRequest("请回答", year = 1988, episode = 10, durationMinutes = 88)
+        assertEquals(
+            DoubanMetadataFetcher.CandidateDecision.ACCEPT,
+            fetcher.decideCandidate(
+                chineseRequest,
+                detail("请回答1988", listOf("Reply 1988"), 2015, "90分钟"),
+                series,
+            ),
+        )
+    }
+
+    @Test
     fun `近似片名进入豆瓣候选排序并按年份排除冲突条目`() {
         val old = DoubanSubject("1855494", "捕风捉影", 2005, null, null, "movie")
         val new = DoubanSubject("36600459", "捕风追影", 2025, null, null, "movie")

@@ -51,6 +51,9 @@ class CoverStore(
 
     fun version(mediaKey: String): Int = index.find(mediaKey)?.version ?: 0
 
+    /** 清理累计失败达到阈值的退避记录；已保存封面与其索引不受影响。 */
+    fun purgeStaleFailures(threshold: Int): Int = index.deleteFailuresAtLeast(threshold)
+
     /** 读取校验通过的封面字节；文件丢失/损坏时视为无有效缓存并清理索引，允许重建。 */
     fun readValid(mediaKey: String): Pair<CoverRecord, ByteArray>? {
         val record = index.find(mediaKey) ?: return null

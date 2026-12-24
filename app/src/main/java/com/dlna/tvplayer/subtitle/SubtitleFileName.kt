@@ -38,6 +38,17 @@ object SubtitleFileName {
     private val BRACKET_SEPARATORS = Regex("([\\[\\](){}【】,;+])")
     private val DOT_DASH_SEPARATORS = Regex("[._\\-]+")
     private val WHITESPACE = Regex("\\s+")
+    private val BRACKET_GROUP = Regex("\\[([^\\]]*)\\]|【([^】]*)】")
+    private val BRACKET_ANY = Regex("\\[[^\\]]*\\]|【[^】]*】")
+    private val FANSUB_GROUP = Regex(".*(?:字幕|翻译|压制|发布|搬运|制作)(?:组|社|屋|站|论坛|工作室).*")
+    private val EXTRA_TECHNICAL_TAGS = setOf("raw", "bd", "box", "tv", "diy", "rip")
+
+    /** 常见视频与字幕扩展名：仅剔除这些后缀，避免把 .Ep01/.S01/.2013 这类有效信息当扩展名丢掉。 */
+    private val MEDIA_EXTENSIONS = setOf(
+        "mkv", "mp4", "avi", "mov", "wmv", "flv", "webm", "ts", "m2ts", "mts", "mpg", "mpeg",
+        "mpe", "m2v", "rmvb", "rm", "vob", "iso", "3gp", "f4v", "m4v", "ogm", "ogv", "divx",
+        "asf", "dat", "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "pgs", "smi", "sami",
+    )
 
     /** 单词标签（小写）。 */
     private val TAGS = setOf(
@@ -63,7 +74,8 @@ object SubtitleFileName {
     )
 
     fun parse(raw: String, parentFolder: String? = null): MediaQuery {
-        val base = stripExtension(raw)
+        val stripped = stripExtension(raw)
+        val base = prepareBracketName(stripped) ?: stripped
         // 目录形式的输入（“三体/第03集.mp4”）用上级目录补剧名。
         val folder = parentFolder?.takeIf { it.isNotBlank() } ?: parentFromPath(raw)
         var flat = normalize(base)
@@ -135,6 +147,11 @@ object SubtitleFileName {
             i++
         }
 
+        // 片名末尾自带季号（如 リーガル.ハイ2、Legal High 2）且未显式写季集时，拆出季号。
+        if (season == null && episode != null && titleTokens.isNotEmpty()) {
+            splitTrailingSeason(titleTokens)?.let { season = it }
+        }
+
         if (titleTokens.isEmpty() && folder != null) {
             val parent = parse(folder)
             if (parent.title.isNotBlank()) {
@@ -189,16 +206,109 @@ object SubtitleFileName {
         )
     }
 
-    private fun stripExtension(name: String): String {
+    internal fun stripExtension(name: String): String {
         val trimmed = name.substringAfterLast('/').substringAfterLast('\\')
         val dot = trimmed.lastIndexOf('.')
-        if (dot <= 0) return trimmed
-        val suffix = trimmed.substring(dot + 1)
-        return if (suffix.isNotEmpty() && suffix.length <= 6 && suffix.all { it.isLetter() || it.isDigit() }) {
-            trimmed.substring(0, dot)
-        } else {
-            trimmed
+        if (dot < 0) return trimmed
+        val suffix = trimmed.substring(dot + 1).lowercase()
+        return if (suffix in MEDIA_EXTENSIONS) trimmed.substring(0, dot) else trimmed
+    }
+
+    /**
+     * 整个名称都由方括号分组构成（如日剧 BD 压制名）时，按分组挑出片名，
+     * 保留集数标记与独立年份，跳过发布组、字幕组与技术标签分组；其余情况返回 null。
+     */
+    private fun prepareBracketName(base: String): String? {
+        val outside = BRACKET_ANY.replace(base, "").trim().trim('.', ' ')
+        if (outside.isNotEmpty()) return null
+        val groups = BRACKET_GROUP.findAll(base)
+            .map { match -> match.groupValues[1].ifEmpty { match.groupValues[2] }.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        if (groups.isEmpty()) return null
+        val titleGroups = mutableListOf<String>()
+        val episodeGroups = mutableListOf<String>()
+        val yearGroups = mutableListOf<String>()
+        groups.forEachIndexed { index, group ->
+            when {
+                hasEpisodeMarker(group) -> episodeGroups += group
+                YEAR_TOKEN.matches(group) -> yearGroups += group
+                isTechnicalOnly(group) -> Unit
+                groups.size > 1 && (index == 0 || '&' in group || '@' in group) && isReleaseGroup(group) -> Unit
+                FANSUB_GROUP.matches(group) -> Unit
+                else -> titleGroups += group
+            }
         }
+        if (titleGroups.isEmpty()) return null
+        val combined = titleGroups + episodeGroups + yearGroups
+        return combined.joinToString(" ")
+    }
+
+    private fun hasEpisodeMarker(content: String): Boolean {
+        val text = normalize(content)
+        return SEASON_EPISODE.containsMatchIn(text) ||
+            CHINESE_EPISODE.containsMatchIn(text) ||
+            EPISODE_WORD.containsMatchIn(text) ||
+            SEASON_ONLY.containsMatchIn(text) ||
+            EPISODE_SHORT.containsMatchIn(text)
+    }
+
+    private fun isReleaseGroup(content: String): Boolean {
+        if (content.any { isCjk(it) } || content.any { it.isWhitespace() }) return false
+        val letters = content.filter { it.isLetter() }
+        return letters.isNotEmpty() && letters.all { it.isUpperCase() }
+    }
+
+    private fun isTechnicalOnly(content: String): Boolean {
+        val flat = normalize(content)
+            .replace(BRACKET_SEPARATORS, " ")
+            .replace(DOT_DASH_SEPARATORS, " ")
+            .replace(WHITESPACE, " ")
+            .trim()
+        val tokens = flat.split(' ').filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return true
+        var sawTag = false
+        var index = 0
+        while (index < tokens.size) {
+            val lower = tokens[index].lowercase()
+            val next = tokens.getOrNull(index + 1)?.lowercase()
+            if (next != null && (lower to next) in COMPOUND_TAGS) {
+                sawTag = true
+                index += 2
+                continue
+            }
+            if (lower in TAGS || lower in EXTRA_TECHNICAL_TAGS) {
+                sawTag = true
+                index++
+                continue
+            }
+            if (lower.length <= 2 && lower.all { it.isDigit() }) {
+                index++
+                continue
+            }
+            return false
+        }
+        return sawTag || tokens.all { token -> token.all { it.isDigit() } }
+    }
+
+    private fun splitTrailingSeason(tokens: MutableList<String>): Int? {
+        val last = tokens.lastOrNull() ?: return null
+        if (last.length >= 2) {
+            val season = last.last().digitToIntOrNull()
+            val prefix = last.dropLast(1).trim()
+            if (season != null && season in 2..9 && prefix.any { it.isLetter() }) {
+                tokens[tokens.lastIndex] = prefix
+                return season
+            }
+        }
+        if (tokens.size >= 2 && last.length == 1) {
+            val season = last[0].digitToIntOrNull()
+            if (season != null && season in 2..9) {
+                tokens.removeAt(tokens.lastIndex)
+                return season
+            }
+        }
+        return null
     }
 
     /** 取路径中紧邻文件名的上级目录名。 */

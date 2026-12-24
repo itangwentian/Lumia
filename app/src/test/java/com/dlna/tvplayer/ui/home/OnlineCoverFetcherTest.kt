@@ -39,6 +39,46 @@ class OnlineCoverFetcherTest {
     }
 
     @Test
+    fun `集数缩写与全方括号日剧命名都能识别片名与季集`() {
+        val firstSeason = CoverQuery.fromTitle("胜者即是正义 Legal.High.Ep01")
+        assertEquals("胜者即是正义", firstSeason?.title)
+        assertEquals(listOf("Legal High"), firstSeason?.aliases)
+        assertEquals(1, firstSeason?.season)
+        assertEquals(1, firstSeason?.episode)
+        assertEquals("胜者即是正义##tv1e1", firstSeason?.cacheKey)
+
+        val secondSeason = CoverQuery.fromTitle(
+            "[APPLE51320&KUNO-DIY][RAW][リーガル.ハイ2 2013 BD-BOX(Legal High2)][TV-ep01][BDRIP][1080P][X264-10bit_FLAC]",
+        )
+        assertEquals("リーガル ハイ", secondSeason?.title)
+        assertEquals(2013, secondSeason?.year)
+        assertEquals(2, secondSeason?.season)
+        assertEquals(1, secondSeason?.episode)
+        assertEquals("リーガル ハイ#2013#tv2e1", secondSeason?.cacheKey)
+
+        val bracketWithExtension = CoverQuery.fromTitle("[字幕组][流浪地球2][2023][1080p].mkv")
+        assertEquals("流浪地球2", bracketWithExtension?.title)
+        assertEquals(2023, bracketWithExtension?.year)
+    }
+
+    @Test
+    fun `缓存键为不含版本前缀的稳定键`() {
+        val movie = CoverRequest(title = "捕风追影", year = 2025)
+        assertEquals("捕风追影#2025", movie.cacheKey)
+        assertFalse(movie.cacheKey.startsWith("v"))
+
+        val noYear = CoverRequest(title = "1917")
+        assertEquals("1917#", noYear.cacheKey)
+
+        val series = CoverRequest(title = "三体", season = 1, episode = 2)
+        assertEquals("三体##tv1e2", series.cacheKey)
+
+        val parsed = CoverQuery.fromTitle("三体.S01E02.2160p.WEB-DL.H265.mkv")
+        assertEquals("三体##tv1e2", parsed?.cacheKey)
+        assertTrue(Regex("^v\\d+:").find(parsed?.cacheKey.orEmpty()) == null)
+    }
+
+    @Test
     fun `清洗英文发行文件名中的发布组与音轨标签`() {
         assertEquals(
             CoverRequest(title = "Zootopia", year = 2016),
@@ -377,6 +417,44 @@ class OnlineCoverFetcherTest {
 
         // 爱奇艺条目 116 分钟与本地 141 分钟冲突，判为同名旧片；优酷/猫眼的同名同片条目一并排除。
         assertEquals(listOf("https://img.example.com/douban-new.jpg"), ranked.map { it.url })
+    }
+
+    @Test
+    fun `片名自带年份的剧集按完整片名匹配且年份不参与冲突`() {
+        val request = CoverQuery.fromTitle("Reply.1988.E01.Bluray.1080p.HEVC.10bit.AC3-ENL@FRDS")!!
+        assertEquals("Reply", request.title)
+        assertEquals(1988, request.year)
+        assertEquals(1, request.episode)
+        assertTrue(CoverMatcher.matchesTitleWithYear("Reply 1988", request))
+        assertEquals(CoverMatcher.MATCH_EXACT, CoverMatcher.matchLevel("Reply 1988", request))
+        assertEquals(
+            10,
+            CoverMatcher.titleStrength(CoverCandidate("Reply 1988", 2015, "https://img.example.com/a.jpg"), request),
+        )
+        assertEquals(
+            0,
+            CoverMatcher.yearStrength(CoverCandidate("Reply 1988", 2015, "https://img.example.com/a.jpg"), request),
+        )
+        // 同名电影（片名不含年份）仍按年份冲突处理，避免误配同名电影。
+        assertEquals(
+            CoverMatcher.MATCH_EXACT,
+            CoverMatcher.matchLevel("Reply", request),
+        )
+        assertEquals(-6, CoverMatcher.yearStrength(CoverCandidate("Reply", 2022, "https://img.example.com/b.jpg"), request))
+
+        val chinese = CoverQuery.fromTitle("请回答.1988.第10集.mp4")!!
+        assertEquals("请回答", chinese.title)
+        assertEquals(1988, chinese.year)
+        assertEquals(10, chinese.episode)
+        assertEquals(CoverMatcher.MATCH_EXACT, CoverMatcher.matchLevel("请回答1988", chinese))
+        assertEquals(
+            10,
+            CoverMatcher.titleStrength(CoverCandidate("请回答1988", 2015, "https://img.example.com/c.jpg"), chinese),
+        )
+        assertEquals(
+            0,
+            CoverMatcher.yearStrength(CoverCandidate("请回答1988", 2015, "https://img.example.com/c.jpg"), chinese),
+        )
     }
 
     @Test

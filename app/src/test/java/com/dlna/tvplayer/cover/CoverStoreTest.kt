@@ -47,6 +47,12 @@ class CoverStoreTest {
         override fun clearFailure(mediaKey: String) {
             failures.remove(mediaKey)
         }
+
+        override fun deleteFailuresAtLeast(attempts: Int): Int {
+            val stale = failures.values.filter { it.attempts >= attempts }
+            stale.forEach { failures.remove(it.mediaKey) }
+            return stale.size
+        }
     }
 
     private val validBytes = "VALID-COVER-DATA".toByteArray()

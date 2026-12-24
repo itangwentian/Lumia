@@ -42,6 +42,7 @@ import com.dlna.tvplayer.playback.color.ColorOutputMode
 import com.dlna.tvplayer.subtitle.SubtitleDownloadResult
 import com.dlna.tvplayer.ui.MediaTitleResolver
 import com.dlna.tvplayer.ui.MediaTitleUi
+import com.dlna.tvplayer.ui.home.CoverQuery
 import com.dlna.tvplayer.ui.home.MediaFormat
 import com.dlna.tvplayer.ui.home.PosterLoader
 import com.dlna.tvplayer.ui.subtitle.SubtitleSearchActivity
@@ -953,6 +954,7 @@ class PlayerActivity : ComponentActivity() {
             directoryTitles = titles,
             directoryParents = parents,
             controlUrl = device.controlUrl,
+            titleKey = CoverQuery.fromTitle(media.title, media.durationMs)?.cacheKey,
         ) ?: return@withContext null
         val record = store.record(resolved.first) ?: return@withContext null
         if (record.version > 0) resolved.first to record.version else null

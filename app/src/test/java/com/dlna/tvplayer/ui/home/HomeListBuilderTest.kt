@@ -109,6 +109,27 @@ class HomeListBuilderTest {
     }
 
     @Test
+    fun `分组内按文件名自然升序排列剧集且不受日期影响`() {
+        val titles = listOf(
+            "请回答1988.第10集", "请回答1988.第2集", "请回答1988.第20集", "请回答1988.第1集",
+            "请回答1988.第11集", "请回答1988.第3集", "请回答1988.第19集", "请回答1988.第4集",
+            "请回答1988.第12集", "请回答1988.第5集", "请回答1988.第18集", "请回答1988.第6集",
+            "请回答1988.第13集", "请回答1988.第7集", "请回答1988.第17集", "请回答1988.第8集",
+            "请回答1988.第14集", "请回答1988.第9集", "请回答1988.第16集", "请回答1988.第15集",
+        )
+        val all = titles.mapIndexed { index, title ->
+            video(index + 1L, title, date = "2024-01-${(20 - index).toString().padStart(2, '0')}", parentId = "10")
+        }
+        val group = HomeListBuilder.directoryGroups(
+            state(
+                all = all,
+                directories = mapOf("1:10" to "请回答1988"),
+            ),
+        ).single()
+        assertEquals((1..20).map { "请回答1988.第${it}集" }, group.videos.map { it.title })
+    }
+
+    @Test
     fun `根目录与缺失目录名使用兜底标题`() {
         val items = HomeListBuilder.build(
             state(
@@ -124,7 +145,7 @@ class HomeListBuilderTest {
     }
 
     @Test
-    fun `不超过5个视频的目录并入父目录并保持首次出现顺序`() {
+    fun `不超过4个视频的目录并入父目录并保持首次出现顺序`() {
         val groups = HomeListBuilder.directoryGroups(
             state(
                 all = listOf(
@@ -145,7 +166,7 @@ class HomeListBuilderTest {
     }
 
     @Test
-    fun `合并后仍不超过5个继续向上一级合并`() {
+    fun `合并后仍不超过4个继续向上一级合并`() {
         val groups = HomeListBuilder.directoryGroups(
             state(
                 all = listOf(
@@ -184,7 +205,7 @@ class HomeListBuilderTest {
     }
 
     @Test
-    fun `合并达到6个后不再向更上一级合并`() {
+    fun `合并达到5个后不再向更上一级合并`() {
         val groups = HomeListBuilder.directoryGroups(
             state(
                 all = listOf(
@@ -192,16 +213,13 @@ class HomeListBuilderTest {
                     video(2, "B", parentId = "11"),
                     video(3, "C", parentId = "11"),
                     video(4, "D", parentId = "11"),
-                    video(5, "E", parentId = "11"),
-                    video(8, "H", parentId = "10"),
-                    video(9, "I", parentId = "12"),
-                    video(10, "J", parentId = "12"),
-                    video(11, "K", parentId = "12"),
-                    video(12, "L", parentId = "12"),
-                    video(13, "M", parentId = "12"),
-                    video(14, "N", parentId = "12"),
-                    video(15, "O", parentId = "12"),
-                    video(16, "P", parentId = "12"),
+                    video(8, "E", parentId = "10"),
+                    video(9, "F", parentId = "12"),
+                    video(10, "G", parentId = "12"),
+                    video(11, "H", parentId = "12"),
+                    video(12, "I", parentId = "12"),
+                    video(13, "J", parentId = "12"),
+                    video(14, "K", parentId = "12"),
                 ),
                 directories = mapOf("1:10" to "父目录", "1:11" to "子目录", "1:12" to "祖父目录"),
                 directoryParents = mapOf("1:11" to "1:10", "1:10" to "1:12"),
@@ -209,12 +227,12 @@ class HomeListBuilderTest {
         )
         assertEquals(listOf("header-dir-1:10", "header-dir-1:12"), groups.map { it.key })
         assertEquals(listOf("祖父目录 - 父目录", "祖父目录"), groups.map { it.title })
-        assertEquals(listOf(1L, 2L, 3L, 4L, 5L, 8L), groups[0].videos.map { it.id })
-        assertEquals((9L..16L).toList(), groups[1].videos.map { it.id })
+        assertEquals(listOf(1L, 2L, 3L, 4L, 8L), groups[0].videos.map { it.id })
+        assertEquals((9L..14L).toList(), groups[1].videos.map { it.id })
     }
 
     @Test
-    fun `多个子目录合并后达到6个则停在父目录`() {
+    fun `多个子目录合并后达到5个则停在父目录`() {
         val groups = HomeListBuilder.directoryGroups(
             state(
                 all = listOf(
@@ -222,10 +240,7 @@ class HomeListBuilderTest {
                     video(2, "B", parentId = "12"),
                     video(3, "C", parentId = "11"),
                     video(4, "D", parentId = "12"),
-                    video(5, "E", parentId = "11"),
-                    video(6, "F", parentId = "12"),
-                    video(7, "G", parentId = "11"),
-                    video(8, "H", parentId = "12"),
+                    video(5, "E", parentId = "12"),
                 ),
                 directories = mapOf("1:10" to "父目录", "1:11" to "子目录甲", "1:12" to "子目录乙"),
                 directoryParents = mapOf("1:11" to "1:10", "1:12" to "1:10", "1:10" to "1:0"),
@@ -234,11 +249,11 @@ class HomeListBuilderTest {
         val group = groups.single()
         assertEquals("header-dir-1:10", group.key)
         assertEquals("父目录", group.title)
-        assertEquals((1L..8L).toList(), group.videos.map { it.id })
+        assertEquals((1L..5L).toList(), group.videos.map { it.id })
     }
 
     @Test
-    fun `一级目录不超过5个保持独立且根目录影片单独成组`() {
+    fun `一级目录不超过4个保持独立且根目录影片单独成组`() {
         val groups = HomeListBuilder.directoryGroups(
             state(
                 all = listOf(
@@ -257,7 +272,7 @@ class HomeListBuilderTest {
     }
 
     @Test
-    fun `按完整目录结构分组且深层目录超过5个时独立成组`() {
+    fun `按完整目录结构分组且深层目录超过4个时独立成组`() {
         val groups = HomeListBuilder.directoryGroups(
             state(
                 all = (1L..8L).map { video(it, "D$it", parentId = "13") } +
@@ -291,7 +306,7 @@ class HomeListBuilderTest {
     }
 
     @Test
-    fun `二级目录含深层影片后不超过5个并入一级目录`() {
+    fun `二级目录含深层影片后不超过4个并入一级目录`() {
         val groups = HomeListBuilder.directoryGroups(
             state(
                 all = listOf(
@@ -329,7 +344,7 @@ class HomeListBuilderTest {
     }
 
     @Test
-    fun `隐藏子树内不超过5个的目录向隐藏父目录反复合并且不混入普通分组`() {
+    fun `隐藏子树内不超过4个的目录向隐藏父目录反复合并且不混入普通分组`() {
         val groups = HomeListBuilder.directoryGroups(
             state(
                 all = listOf(

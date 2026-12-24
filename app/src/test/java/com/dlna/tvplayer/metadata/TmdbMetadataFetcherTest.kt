@@ -244,6 +244,48 @@ class TmdbMetadataFetcherTest {
     }
 
     @Test
+    fun `片名自带年份的剧集匹配正确剧集并拒绝同名电影`() {
+        fun detail(mediaType: String, title: String, original: String?, aliases: List<String>, year: Int) = TmdbDetail(
+            id = 1,
+            mediaType = mediaType,
+            title = title,
+            originalTitle = original,
+            aliases = aliases,
+            year = year,
+            overview = "简介",
+            tagline = null,
+            posterPath = null,
+            backdropPath = null,
+            rating = null,
+            ratingCount = null,
+            genres = emptyList(),
+            directors = emptyList(),
+            actors = emptyList(),
+            countries = emptyList(),
+            languages = emptyList(),
+            releaseDate = null,
+            runtimeMinutes = null,
+        )
+
+        val request = CoverRequest("Reply", year = 1988, episode = 1)
+        assertEquals(
+            TmdbCandidateDecision.ACCEPT,
+            decideTmdbCandidate(
+                request,
+                detail("tv", "请回答1988", "응답하라 1988", listOf("Reply 1988"), 2015),
+            ),
+        )
+        // 同名电影不能借助剧集年份兜底通过，避免把《Reply》电影误配成剧集。
+        assertEquals(
+            TmdbCandidateDecision.REJECT,
+            decideTmdbCandidate(
+                request,
+                detail("movie", "Reply", null, emptyList(), 2022),
+            ),
+        )
+    }
+
+    @Test
     fun `多来源合并保留豆瓣评分并补齐 TMDB 简介与背景图`() {
         val request = CoverRequest("Interstellar", year = 2014)
         val douban = MediaMetadata(
@@ -334,6 +376,84 @@ class TmdbMetadataFetcherTest {
         // TMDB 来源同样视为确定的精确匹配条目（影评补齐后）。
         val confirmed = onlyTmdb.copy(reviews = listOf(MediaReview(content = "不错", source = "猫眼")), reviewsRevision = 2)
         assertTrue(confirmed.isConfirmedExactMatch(CoverRequest("星际穿越", year = 2014)))
+    }
+
+    @Test
+    fun `无年份同名影片优先票数与热度更高的正确电影`() {
+        fun searchItem(
+            id: Int,
+            title: String,
+            original: String?,
+            year: Int,
+            ratingCount: Int,
+            popularity: Double,
+            rating: Double,
+        ) = TmdbSearchItem(
+            id = id,
+            mediaType = "movie",
+            title = title,
+            originalTitle = original,
+            year = year,
+            overview = null,
+            posterPath = null,
+            backdropPath = null,
+            rating = rating,
+            ratingCount = ratingCount,
+            popularity = popularity,
+        )
+
+        fun detail(id: Int, title: String, original: String?, year: Int, runtime: Int, ratingCount: Int, rating: Double) =
+            TmdbDetail(
+                id = id,
+                mediaType = "movie",
+                title = title,
+                originalTitle = original,
+                aliases = emptyList(),
+                year = year,
+                overview = "简介",
+                tagline = null,
+                posterPath = null,
+                backdropPath = null,
+                rating = rating,
+                ratingCount = ratingCount,
+                genres = emptyList(),
+                directors = emptyList(),
+                actors = emptyList(),
+                countries = emptyList(),
+                languages = emptyList(),
+                releaseDate = null,
+                runtimeMinutes = runtime,
+            )
+
+        val movie2006 = searchItem(9788, "录取通知", "Accepted", 2006, ratingCount = 1913, popularity = 4.32, rating = 6.47)
+        val documentary2022 = searchItem(821516, "Accepted", null, 2022, ratingCount = 4, popularity = 0.38, rating = 5.25)
+        val request = CoverRequest("Accepted", durationMinutes = 93)
+
+        // 主标题译名不同但原名精确一致，两者片名同权，再由票数与热度分出先后。
+        assertEquals(10, tmdbTitleStrength(movie2006, request))
+        assertEquals(10, tmdbTitleStrength(documentary2022, request))
+        val ranked = rankTmdbSearchItems(listOf(documentary2022, movie2006), request)
+        assertEquals(listOf(9788, 821516), ranked.map { it.item.id })
+
+        // 无年份且存在多个同名精确候选时需要比较后再接受，首个候选本身也能通过校验。
+        assertTrue(shouldCompareTmdbCandidates(request, ranked.map { it.item }))
+        val movieDetail = detail(9788, "录取通知", "Accepted", 2006, 93, 1913, 6.47)
+        val documentaryDetail = detail(821516, "Accepted", "Accepted", 2022, 92, 4, 5.25)
+        assertEquals(TmdbCandidateDecision.ACCEPT, decideTmdbCandidate(request, movieDetail))
+        assertEquals(TmdbCandidateDecision.ACCEPT, decideTmdbCandidate(request, documentaryDetail))
+        assertTrue(
+            tmdbCandidateConfidence(movie2006, movieDetail) >
+                tmdbCandidateConfidence(documentary2022, documentaryDetail),
+        )
+
+        // 带年份或仅一个精确同名候选时保持原有直接接受流程。
+        assertEquals(
+            listOf(9788, 821516),
+            rankTmdbSearchItems(listOf(documentary2022, movie2006), CoverRequest("Accepted", year = 2006))
+                .map { it.item.id },
+        )
+        assertTrue(!shouldCompareTmdbCandidates(CoverRequest("Accepted", year = 2006), ranked.map { it.item }))
+        assertTrue(!shouldCompareTmdbCandidates(request, listOf(documentary2022)))
     }
 
     @Test

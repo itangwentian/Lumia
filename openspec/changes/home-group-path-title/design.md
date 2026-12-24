@@ -2,7 +2,7 @@
 
 ## Context
 
-见 proposal.md - Why。当前 `HomeListBuilder.directoryGroups()` 已实现完整目录结构分组、不超过 5 个视频逐级向上合并、顶层目录与隐藏目录保护，以及基于 `directoryParents` 的父链构建与环检测；分组标题目前只调用 `directoryTitle(state, key)` 取最终分组目录自身的名字。目录标题和父级关系分别由 `HomeUiState.directoryTitles` / `HomeUiState.directoryParents` 提供，根目录对象 id 为 `"0"`。见 `specs/tv-home-ui/spec.md`。
+见 proposal.md - Why。当前 `HomeListBuilder.directoryGroups()` 已实现完整目录结构分组、不超过 4 个视频逐级向上合并、顶层目录与隐藏目录保护，以及基于 `directoryParents` 的父链构建与环检测；分组标题目前只调用 `directoryTitle(state, key)` 取最终分组目录自身的名字。目录标题和父级关系分别由 `HomeUiState.directoryTitles` / `HomeUiState.directoryParents` 提供，根目录对象 id 为 `"0"`。见 `specs/tv-home-ui/spec.md`。
 
 ## Goals / Non-Goals
 
