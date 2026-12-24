@@ -1,5 +1,6 @@
 package com.dlna.tvplayer.ui.home
 
+import com.dlna.tvplayer.data.AdultDirectory
 import com.dlna.tvplayer.data.ContinueItem
 import com.dlna.tvplayer.data.PlaylistDirectoryPolicy
 import com.dlna.tvplayer.data.StoredMedia
@@ -22,6 +23,8 @@ sealed interface HomeListItem {
         val cover: MediaCoverRef? = null,
         /** 片名解析结果（片名/年份/别名），装配时计算一次，绑定与局部刷新复用，避免每次绑定重复解析。 */
         val request: CoverRequest? = null,
+        /** 位于 ADULT 目录下：名称只显示原始文件名，忽略解析名与网络元数据标题。 */
+        val rawTitleOnly: Boolean = false,
     ) : HomeListItem {
         override val key: String get() = "poster-${media.id}"
     }
@@ -59,14 +62,10 @@ object HomeListBuilder {
     /** 分组影片数不超过该值即视为小分组，需要向上合并。 */
     private const val SMALL_GROUP_MAX_VIDEOS = 5
 
-    /** 目录名命中即视为成人向隐藏分组（忽略大小写与首尾空白）。 */
-    private val HIDDEN_DIRECTORY_TITLES = setOf("adult")
-
     /** 目录名命中即视为文件夹浏览入口容器（忽略大小写与首尾空白），不作为分组标题的一级。 */
     private val BROWSE_FOLDERS_ENTRY_TITLES = setOf("browse folders", "browse folder")
 
-    fun isHiddenDirectoryTitle(title: String?): Boolean =
-        title?.trim()?.lowercase() in HIDDEN_DIRECTORY_TITLES
+    fun isHiddenDirectoryTitle(title: String?): Boolean = AdultDirectory.isAdultTitle(title)
 
     /** 当前是否存在被锁定的隐藏分组，用于决定列表底部是否响应连按解锁。 */
     data class BuiltList(
@@ -109,7 +108,13 @@ object HomeListBuilder {
                     } else {
                         CoverQuery.fromTitle(it.title, it.durationMs)
                     }
-                    HomeListItem.Poster(it, metaVersion(state, request), state.covers[it.id], request)
+                    HomeListItem.Poster(
+                        media = it,
+                        refreshToken = metaVersion(state, request),
+                        cover = state.covers[it.id],
+                        request = request,
+                        rawTitleOnly = group.hidden,
+                    )
                 }
             }
 

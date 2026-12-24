@@ -25,6 +25,7 @@ import com.dlna.tvplayer.R
 import com.dlna.tvplayer.TvPlayerApp
 import com.dlna.tvplayer.databinding.ActivityMainBinding
 import com.dlna.tvplayer.databinding.ViewMiniPlayerBinding
+import com.dlna.tvplayer.data.AdultDirectory
 import com.dlna.tvplayer.data.ContinueItem
 import com.dlna.tvplayer.data.StoredMedia
 import com.dlna.tvplayer.dlna.DeviceRepository
@@ -200,6 +201,13 @@ class MainActivity : ComponentActivity() {
             meta != null &&
             meta.isDetailReady(hasLocalCover)
         ) {
+            val state = viewModel.uiState.value
+            val rawTitleOnly = AdultDirectory.contains(
+                media.deviceId,
+                media.parentId,
+                state.directoryTitles,
+                state.directoryParents,
+            )
             DetailActivity.start(
                 this,
                 media.id,
@@ -208,6 +216,7 @@ class MainActivity : ComponentActivity() {
                 media.title,
                 media.durationMs,
                 media.albumArtUrl,
+                rawTitleOnly = rawTitleOnly,
             )
         } else {
             PlayerActivity.start(this, media.id)
