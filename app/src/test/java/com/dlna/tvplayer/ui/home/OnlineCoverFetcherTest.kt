@@ -15,7 +15,7 @@ class OnlineCoverFetcherTest {
             CoverQuery.fromTitle("示例.2024.1080p.BluRay.x264.mkv"),
         )
         assertEquals(
-            CoverRequest(title = "三体", year = null),
+            CoverRequest(title = "三体", year = null, season = 1, episode = 1),
             CoverQuery.fromTitle("三体.S01E01.2160p.WEB-DL.H265.mkv"),
         )
         assertEquals(
@@ -303,6 +303,24 @@ class OnlineCoverFetcherTest {
     }
 
     @Test
+    fun `英文片名忽略重音连接符与上下分部后缀`() {
+        assertEquals("jokerfolieadeux", CoverMatcher.normalizeTitle("Joker: Folie à Deux"))
+        assertEquals("deadpoolandwolverine", CoverMatcher.normalizeTitle("Deadpool & Wolverine"))
+        assertEquals("amelie", CoverMatcher.normalizeTitle("Amélie"))
+        assertEquals("灿烂人生", CoverMatcher.baseTitle("灿烂人生 上"))
+        assertEquals("灿烂人生", CoverMatcher.baseTitle("灿烂人生（下）"))
+        // 非分部语义的“上”不应被误删。
+        assertEquals("云上", CoverMatcher.baseTitle("云上"))
+        assertEquals(
+            10,
+            CoverMatcher.titleStrength(
+                CoverCandidate("Deadpool & Wolverine", 2024, "https://img.example.com/a.jpg"),
+                CoverRequest("Deadpool and Wolverine", year = 2024),
+            ),
+        )
+    }
+
+    @Test
     fun `等长一字之差的汉字片名按近似匹配给 8 分`() {
         assertEquals(
             8,
@@ -312,7 +330,9 @@ class OnlineCoverFetcherTest {
             ),
         )
         assertTrue(CoverMatcher.isNearTitle("捕风捉影", "捕风追影"))
+        assertTrue(CoverMatcher.isNearTitle("这杀手不太冷静", "这个杀手不太冷静"))
         assertFalse(CoverMatcher.isNearTitle("捕风捉影", "捕风追影记"))
+        assertFalse(CoverMatcher.isNearTitle("流浪地球", "流浪地球2"))
         assertFalse(CoverMatcher.isNearTitle("捕风捉影", "捕风捉影"))
         // 数字等差不算近似片名，避免同名系列误判。
         assertEquals(

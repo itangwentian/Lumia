@@ -174,7 +174,7 @@ class PosterLoader(
     ): Bitmap? {
         decodeCached(diskKey, memKey, targetWidth, targetHeight)?.let { return it }
         val bytes = attempt {
-            http.getBytes(url, allowCleartextLan = true, headers = imageHeaders())
+            http.getBytes(url, allowCleartextLan = true, headers = imageHeaders(url))
         } ?: return null
         val decoded = runCatching { decodeSampled(bytes, targetWidth, targetHeight) }
             .getOrNull() ?: return null
@@ -281,18 +281,21 @@ class PosterLoader(
         val diskKey = "url:$url"
         cache?.readCover(diskKey)?.let { return it }
         val bytes = attempt {
-            http.getBytes(url, allowCleartextLan = false, headers = imageHeaders())
+            http.getBytes(url, allowCleartextLan = false, headers = imageHeaders(url))
         } ?: return null
         runCatching { cache?.writeCover(diskKey, bytes) }
         return bytes
     }
 
-    private fun imageHeaders(): Map<String, String> = mapOf(
-        "User-Agent" to OnlineCoverFetcher.USER_AGENT,
-        "Accept" to "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        "Accept-Language" to "zh-CN,zh;q=0.9",
-        "Referer" to "https://m.douban.com/",
-    )
+    private fun imageHeaders(url: String): Map<String, String> = buildMap {
+        put("User-Agent", OnlineCoverFetcher.USER_AGENT)
+        put("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+        put("Accept-Language", "zh-CN,zh;q=0.9")
+        // TMDB 官方图床不携带豆瓣来源页，避免防盗链策略差异。
+        if (!url.contains("image.tmdb.org", ignoreCase = true)) {
+            put("Referer", "https://m.douban.com/")
+        }
+    }
 
     private fun isRecentFailure(query: String): Boolean {
         val at = synchronized(onlineFailures) { onlineFailures[query] } ?: return false

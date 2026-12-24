@@ -20,6 +20,19 @@ internal data class DoubanSubject(
     val type: String?,
 )
 
+/** 一次影评抓取结果：本批条目，以及豆瓣 / 猫眼各自的下一页偏移与是否已到底。 */
+data class ReviewFetchResult(
+    val reviews: List<MediaReview>,
+    val doubanCursor: Int,
+    val doubanExhausted: Boolean,
+    val maoyanId: String? = null,
+    val maoyanCursor: Int = 0,
+    val maoyanExhausted: Boolean = true,
+) {
+    /** 所有来源都没有更多时才算整体到底。 */
+    val exhausted: Boolean get() = doubanExhausted && maoyanExhausted
+}
+
 internal data class DoubanDetail(
     val id: String?,
     val title: String,
@@ -53,6 +66,20 @@ class DoubanMetadataFetcher(
 ) {
 
     suspend fun fetch(request: CoverRequest): MediaMetadata? = withContext(Dispatchers.IO) {
+        val resolved = resolveDetail(request) ?: return@withContext null
+        buildMetadata(request, resolved.first, resolved.second, includeReviews = true)
+    }
+
+    /**
+     * 仅抓取基础资料（简介/评分/演职员/封面），不等待影评；
+     * 供多来源合并先写入缓存，影评由介绍页按独立步骤补全。
+     */
+    suspend fun fetchBasic(request: CoverRequest): MediaMetadata? = withContext(Dispatchers.IO) {
+        val resolved = resolveDetail(request) ?: return@withContext null
+        buildMetadata(request, resolved.first, resolved.second, includeReviews = false)
+    }
+
+    private suspend fun resolveDetail(request: CoverRequest): Pair<DoubanDetail, DoubanSubject>? {
         var fallback: Pair<DoubanDetail, DoubanSubject>? = null
         for (subject in findCandidates(request).take(MAX_DETAIL_ATTEMPTS)) {
             val detail = fetchDetail(subject) ?: continue
@@ -61,24 +88,28 @@ class DoubanMetadataFetcher(
                 CandidateDecision.FALLBACK -> {
                     if (fallback == null) fallback = detail to subject
                 }
-                CandidateDecision.ACCEPT -> return@withContext buildMetadata(request, detail, subject)
+                CandidateDecision.ACCEPT -> return detail to subject
             }
         }
         // 片名精确同名但时长不符时继续寻找更吻合的候选（如错别字文件名同时命中同名旧片），
         // 全部候选都不吻合才退回原精确匹配结果，避免老片元数据完全缺失。
-        val (detail, subject) = fallback ?: return@withContext null
-        buildMetadata(request, detail, subject)
+        return fallback
     }
 
     private suspend fun buildMetadata(
         request: CoverRequest,
         detail: DoubanDetail,
         subject: DoubanSubject,
+        includeReviews: Boolean = true,
     ): MediaMetadata {
         val title = detail.title.ifBlank { subject.title }
         val year = detail.year ?: subject.year
         val doubanId = detail.id ?: subject.id
-        val reviews = fetchAllReviews(request, doubanId, title, year, detail.titles)
+        val reviewResult = if (includeReviews) {
+            fetchAllReviews(request, doubanId, title, year, detail.titles)
+        } else {
+            ReviewFetchResult(emptyList(), 0, false)
+        }
         val aliases = buildList {
             addAll(detail.titles)
             subject.altTitle?.let { add(it) }
@@ -95,6 +126,7 @@ class DoubanMetadataFetcher(
             intro = detail.intro,
             rating = detail.rating,
             ratingCount = detail.ratingCount,
+            ratingSource = if (detail.rating != null) "豆瓣" else null,
             genres = detail.genres,
             directors = detail.directors,
             actors = detail.actors,
@@ -102,8 +134,14 @@ class DoubanMetadataFetcher(
             pubdate = detail.pubdate,
             durations = detail.durations,
             doubanId = doubanId,
-            reviews = reviews,
-            reviewsRevision = MediaMetadata.REVIEWS_REVISION,
+            reviews = reviewResult.reviews,
+            reviewsRevision = if (includeReviews) MediaMetadata.REVIEWS_REVISION else 0,
+            doubanReviewCursor = reviewResult.doubanCursor,
+            doubanReviewsExhausted = reviewResult.doubanExhausted,
+            maoyanId = reviewResult.maoyanId,
+            maoyanReviewCursor = reviewResult.maoyanCursor,
+            maoyanReviewsExhausted = reviewResult.maoyanExhausted,
+            reviewsExhausted = reviewResult.exhausted,
             fetchedAt = clock(),
             found = true,
         )
@@ -111,18 +149,78 @@ class DoubanMetadataFetcher(
 
     /**
      * 为旧版缓存补全多来源影评（豆瓣 + 猫眼）。两个来源都失败时返回 null，避免把空结果写回缓存。
+     * 返回结果同时记录豆瓣影评下一页偏移与是否已到底，供后续增量抓取使用。
      */
-    suspend fun fetchAdditionalReviews(meta: MediaMetadata, request: CoverRequest?): List<MediaReview>? =
+    suspend fun fetchAdditionalReviews(meta: MediaMetadata, request: CoverRequest?): ReviewFetchResult? =
         withContext(Dispatchers.IO) {
-            val douban = meta.doubanId?.takeIf { it.isNotBlank() }?.let { fetchDoubanReviews(it) }.orEmpty()
-            val maoyan = maoyanFetcher.fetch(
+            val id = meta.doubanId?.takeIf { it.isNotBlank() }
+            val douban = id?.let { fetchDoubanReviews(it) }.orEmpty()
+            val maoyanPage = maoyanFetcher.fetchPage(
                 title = meta.title,
                 year = meta.year,
                 aliases = request?.aliases.orEmpty(),
             )
+            val maoyan = maoyanPage?.reviews.orEmpty()
             if (douban.isEmpty() && maoyan.isEmpty()) return@withContext null
-            mergeReviews(douban, maoyan, meta.reviews)
+            ReviewFetchResult(
+                reviews = mergeReviews(douban, maoyan, meta.reviews),
+                doubanCursor = reviewCursorAfter(id, douban),
+                doubanExhausted = reviewExhaustedAfter(id, douban),
+                maoyanId = maoyanPage?.movieId,
+                maoyanCursor = maoyanPage?.nextOffset ?: 0,
+                maoyanExhausted = maoyanPage?.exhausted ?: true,
+            )
         }
+
+    /**
+     * 增量抓取下一页影评：豆瓣按 [doubanStart]、猫眼按 [maoyanOffset] 各自续抓，
+     * 某个来源已到底则跳过；新条目由调用方追加到已有列表末尾，不覆盖旧顺序。
+     */
+    suspend fun fetchMoreReviews(
+        meta: MediaMetadata,
+        request: CoverRequest?,
+        doubanStart: Int,
+        maoyanOffset: Int,
+    ): ReviewFetchResult? = withContext(Dispatchers.IO) {
+        val doubanId = meta.doubanId?.takeIf { it.isNotBlank() }
+        val doubanAttempted = !meta.doubanReviewsExhausted && doubanId != null
+        val doubanPage = if (doubanAttempted) fetchDoubanReviews(doubanId!!, doubanStart) else null
+        val maoyanPage = if (!meta.maoyanReviewsExhausted) {
+            maoyanFetcher.fetchPage(
+                title = meta.title,
+                year = meta.year,
+                aliases = request?.aliases.orEmpty(),
+                offset = maoyanOffset,
+                movieId = meta.maoyanId,
+            )
+        } else null
+        if (!doubanAttempted && maoyanPage == null) return@withContext null
+
+        val doubanCursor: Int
+        val doubanExhausted: Boolean
+        if (doubanPage != null) {
+            val full = doubanPage.size >= REVIEW_COUNT
+            doubanCursor = if (full) doubanStart + REVIEW_COUNT else doubanStart
+            doubanExhausted = !full
+        } else {
+            doubanCursor = meta.doubanReviewCursor
+            doubanExhausted = true
+        }
+        ReviewFetchResult(
+            reviews = doubanPage.orEmpty() + maoyanPage?.reviews.orEmpty(),
+            doubanCursor = doubanCursor,
+            doubanExhausted = doubanExhausted,
+            maoyanId = maoyanPage?.movieId ?: meta.maoyanId,
+            maoyanCursor = maoyanPage?.nextOffset ?: meta.maoyanReviewCursor,
+            maoyanExhausted = maoyanPage?.exhausted ?: meta.maoyanReviewsExhausted,
+        )
+    }
+
+    private fun reviewCursorAfter(id: String?, douban: List<MediaReview>): Int =
+        if (!id.isNullOrBlank() && douban.size >= REVIEW_COUNT) REVIEW_COUNT else 0
+
+    private fun reviewExhaustedAfter(id: String?, douban: List<MediaReview>): Boolean =
+        id.isNullOrBlank() || douban.size < REVIEW_COUNT
 
     private suspend fun fetchAllReviews(
         request: CoverRequest,
@@ -130,11 +228,19 @@ class DoubanMetadataFetcher(
         title: String,
         year: Int?,
         titles: List<String>,
-    ): List<MediaReview> {
+    ): ReviewFetchResult {
         val douban = fetchDoubanReviews(doubanId)
         val aliases = (request.aliases + titles).filter { it.isNotBlank() }.distinct()
-        val maoyan = maoyanFetcher.fetch(title = title, year = year, aliases = aliases)
-        return mergeReviews(douban, maoyan)
+        val maoyanPage = maoyanFetcher.fetchPage(title = title, year = year, aliases = aliases)
+        val maoyan = maoyanPage?.reviews.orEmpty()
+        return ReviewFetchResult(
+            reviews = mergeReviews(douban, maoyan),
+            doubanCursor = reviewCursorAfter(doubanId, douban),
+            doubanExhausted = reviewExhaustedAfter(doubanId, douban),
+            maoyanId = maoyanPage?.movieId,
+            maoyanCursor = maoyanPage?.nextOffset ?: 0,
+            maoyanExhausted = maoyanPage?.exhausted ?: true,
+        )
     }
 
     /** 合并多来源影评并按正文去重，优先保留来源明确的新抓取结果。 */
@@ -207,17 +313,22 @@ class DoubanMetadataFetcher(
         return null
     }
 
-    private suspend fun fetchDoubanReviews(id: String): List<MediaReview> {
+    private suspend fun fetchDoubanReviews(id: String, start: Int = 0): List<MediaReview> {
         val encoded = CoverSearchParsing.urlEncode(id)
-        val movieUrl =
-            "https://m.douban.com/rexxar/api/v2/movie/$encoded/interests?count=$REVIEW_COUNT&order_by=hot&for_mobile=1"
+        val movieUrl = interestsUrl("movie", encoded, start)
         val body = attempt { http.get(movieUrl, allowCleartextLan = false, headers = apiHeaders()) }
         val reviews = body?.let { parseReviews(it) }.orEmpty()
         if (reviews.isNotEmpty()) return reviews
-        val tvUrl =
-            "https://m.douban.com/rexxar/api/v2/tv/$encoded/interests?count=$REVIEW_COUNT&order_by=hot&for_mobile=1"
-        val tvBody = attempt { http.get(tvUrl, allowCleartextLan = false, headers = apiHeaders()) }
+        val tvBody = attempt {
+            http.get(interestsUrl("tv", encoded, start), allowCleartextLan = false, headers = apiHeaders())
+        }
         return tvBody?.let { parseReviews(it) }.orEmpty()
+    }
+
+    private fun interestsUrl(kind: String, encodedId: String, start: Int): String {
+        val paging = if (start > 0) "&start=$start" else ""
+        return "https://m.douban.com/rexxar/api/v2/$kind/$encodedId/interests" +
+            "?count=$REVIEW_COUNT&order_by=hot$paging&for_mobile=1"
     }
 
     internal enum class CandidateDecision { REJECT, FALLBACK, ACCEPT }
@@ -308,7 +419,7 @@ class DoubanMetadataFetcher(
         const val SUGGEST_REFERER = "https://movie.douban.com/"
         const val REVIEW_SOURCE = "豆瓣"
         const val REVIEW_COUNT = 12
-        const val MAX_REVIEW_COUNT = 24
+        const val MAX_REVIEW_COUNT = MediaMetadata.MAX_REVIEWS
         private const val RESULT_COUNT = 8
         private const val MAX_DETAIL_ATTEMPTS = 8
         private val HTML_SUBJECT = Regex(

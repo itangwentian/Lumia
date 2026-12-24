@@ -10,6 +10,12 @@ val localProperties = Properties().apply {
     if (file.exists()) file.inputStream().use { load(it) }
 }
 val defaultOpenSubtitlesApiKey = localProperties.getProperty("OPENSUBTITLES_API_KEY", "")
+// 发布环境优先使用环境变量注入，其次 local.properties；二者均为空时自动降级国内来源，不在界面提示配置。
+val tmdbApiKey = System.getenv("TMDB_API_KEY")?.takeIf { it.isNotBlank() }
+    ?: localProperties.getProperty("TMDB_API_KEY", "")
+val tmdbReadAccessToken = System.getenv("TMDB_READ_ACCESS_TOKEN")?.takeIf { it.isNotBlank() }
+    ?: localProperties.getProperty("TMDB_READ_ACCESS_TOKEN", "")
+fun escapedBuildConfig(value: String): String = value.trim().replace("\\", "\\\\").replace("\"", "\\\"")
 val keystorePropertiesFile = rootProject.file("keystore.properties")
 val keystoreProperties = Properties().apply {
     if (keystorePropertiesFile.exists()) keystorePropertiesFile.inputStream().use { load(it) }
@@ -35,6 +41,8 @@ android {
             "OPEN_SUBTITLES_API_KEY",
             "\"${defaultOpenSubtitlesApiKey.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
         )
+        buildConfigField("String", "TMDB_API_KEY", "\"${escapedBuildConfig(tmdbApiKey)}\"")
+        buildConfigField("String", "TMDB_READ_ACCESS_TOKEN", "\"${escapedBuildConfig(tmdbReadAccessToken)}\"")
     }
 
     signingConfigs {

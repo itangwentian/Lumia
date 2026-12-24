@@ -17,7 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class MediaMetadataRepository(
     private val cache: MediaCache,
-    private val fetcher: DoubanMetadataFetcher = DoubanMetadataFetcher(),
+    private val fetcher: CompositeMetadataFetcher = CompositeMetadataFetcher(),
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val negativeTtlMs: Long = DEFAULT_NEGATIVE_TTL_MS,
@@ -63,7 +63,7 @@ class MediaMetadataRepository(
             if (cached != null && isUsable(cached) && isUsableForRequest(cached, request)) {
                 return@withLock cached.takeIf { it.found }
             }
-            val fetched = attempt { fetcher.fetch(request) }
+            val fetched = attempt { fetcher.fetchBasic(request) }
             val stored = fetched ?: MediaMetadata.failure(
                 key = request.cacheKey,
                 title = request.title,
@@ -88,11 +88,54 @@ class MediaMetadataRepository(
             if (!current.found || current.reviewsRevision >= MediaMetadata.REVIEWS_REVISION) {
                 return@withLock null
             }
-            val reviews = attempt { fetcher.fetchAdditionalReviews(current, request) }
+            val result = attempt { fetcher.fetchAdditionalReviews(current, request) }
                 ?: return@withLock null
             val updated = current.copy(
-                reviews = reviews,
+                reviews = result.reviews,
                 reviewsRevision = MediaMetadata.REVIEWS_REVISION,
+                doubanReviewCursor = result.doubanCursor,
+                doubanReviewsExhausted = result.doubanExhausted,
+                maoyanId = result.maoyanId,
+                maoyanReviewCursor = result.maoyanCursor,
+                maoyanReviewsExhausted = result.maoyanExhausted,
+                reviewsExhausted = result.exhausted,
+            )
+            cache.writeMeta(updated)
+            memory[updated.key] = updated
+            updated
+        }
+    }
+
+    /**
+     * 增量抓取下一页影评：豆瓣与猫眼分别按各自游标续抓，新条目追加到已有列表末尾并写回缓存，
+     * 不影响已展示与已选中的旧条目。无更多结果、整页重复或达到上限时写入 exhausted 标记，
+     * 避免重复请求；请求失败返回 null。
+     */
+    suspend fun loadMoreReviews(request: CoverRequest?, meta: MediaMetadata): MediaMetadata? {
+        if (!meta.found || meta.reviewsExhausted) return null
+        val mutex = locks.getOrPut(meta.key) { Mutex() }
+        return mutex.withLock {
+            val current = memory[meta.key] ?: cache.readMeta(meta.key) ?: meta
+            if (!current.found || current.reviewsExhausted) return@withLock null
+            val doubanStart = current.doubanReviewCursor.takeIf { it > 0 }
+                ?: DoubanMetadataFetcher.REVIEW_COUNT
+            val maoyanOffset = current.maoyanReviewCursor.takeIf { it > 0 }
+                ?: MaoyanReviewFetcher.REVIEW_COUNT
+            val result = attempt {
+                fetcher.fetchMoreReviews(current, request, doubanStart, maoyanOffset)
+            } ?: return@withLock null
+            val merged = appendReviews(current.reviews, result.reviews)
+            val noProgress = result.reviews.isNotEmpty() && merged.size == current.reviews.size
+            val updated = current.copy(
+                reviews = merged,
+                doubanReviewCursor = result.doubanCursor,
+                doubanReviewsExhausted = result.doubanExhausted,
+                maoyanId = result.maoyanId ?: current.maoyanId,
+                maoyanReviewCursor = result.maoyanCursor,
+                maoyanReviewsExhausted = result.maoyanExhausted,
+                reviewsExhausted = result.exhausted ||
+                    noProgress ||
+                    merged.size >= MediaMetadata.MAX_REVIEWS,
             )
             cache.writeMeta(updated)
             memory[updated.key] = updated
@@ -197,14 +240,21 @@ internal fun MediaMetadata.isAccurateForRequest(request: CoverRequest): Boolean 
     val level = (listOf(title) + aliases)
         .maxOfOrNull { CoverMatcher.matchLevel(it, request) }
         ?: CoverMatcher.MATCH_NONE
-    if (request.year != null && year != null && kotlin.math.abs(year - request.year) > 1) return false
+    if (request.year != null && year != null && kotlin.math.abs(year - request.year) > 1) {
+        // 剧集文件名年份可能是单集播出年份，片名精确一致时不以年份拒绝。
+        val seriesExact = request.isSeriesRequest && level == CoverMatcher.MATCH_EXACT
+        if (!seriesExact) return false
+    }
     if (level == CoverMatcher.MATCH_EXACT) return true
     if (level == CoverMatcher.MATCH_NEAR) {
         return CoverMatcher.durationStatus(request.durationMinutes, durations) == true
     }
-    // 外文文件名抓取到豆瓣本地化片名（如 Zootopia → 疯狂动物城）时字面无法匹配；
-    // 豆瓣来源且标题语言不同，再用时长校验兜底，避免旧缓存命中错误影片。
-    if (level == CoverMatcher.MATCH_NONE && !doubanId.isNullOrBlank() && isCrossLanguage(request)) {
+    // 外文文件名抓取到本地化片名（如 Zootopia → 疯狂动物城）时字面无法匹配；
+    // 豆瓣/TMDB 来源且标题语言不同，再用时长校验兜底，避免旧缓存命中错误影片。
+    if (level == CoverMatcher.MATCH_NONE &&
+        (!doubanId.isNullOrBlank() || tmdbId != null) &&
+        isCrossLanguage(request)
+    ) {
         return CoverMatcher.durationStatus(request.durationMinutes, durations) != false
     }
     return false
@@ -224,7 +274,7 @@ private fun Char.isCjkIdeograph(): Boolean = this in '\u4E00'..'\u9FFF'
  * 与豆瓣片名/原名/又名之一精确一致；请求带年份时豆瓣年份必须与之相同。
  */
 internal fun MediaMetadata.isConfirmedExactMatch(request: CoverRequest): Boolean {
-    if (!found || !isComplete || doubanId.isNullOrBlank()) return false
+    if (!found || !isComplete || (doubanId.isNullOrBlank() && tmdbId == null)) return false
     val metaTitles = (listOf(title) + aliases)
         .map { CoverMatcher.normalizeTitle(it) }
         .filter { it.isNotEmpty() }

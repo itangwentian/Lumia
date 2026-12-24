@@ -2,40 +2,67 @@ package com.dlna.tvplayer.ui.detail
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.TransitionDrawable
 import android.os.Build
 import android.os.Bundle
+import android.text.Spannable
+import android.text.SpannableString
+import android.text.SpannableStringBuilder
+import android.text.style.ForegroundColorSpan
+import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
+import androidx.core.content.ContextCompat
 import com.dlna.tvplayer.R
 import com.dlna.tvplayer.TvPlayerApp
+import com.dlna.tvplayer.cover.CoverRecord
 import com.dlna.tvplayer.cover.CoverTarget
 import com.dlna.tvplayer.cover.CoverTargets
 import com.dlna.tvplayer.databinding.ActivityDetailBinding
-import com.dlna.tvplayer.databinding.ItemDetailReviewBinding
-import com.dlna.tvplayer.databinding.ViewMiniPlayerBinding
+import com.dlna.tvplayer.databinding.ItemReviewCardBinding
 import com.dlna.tvplayer.metadata.MediaMetadata
 import com.dlna.tvplayer.metadata.MediaReview
+import com.dlna.tvplayer.playback.PlaybackProgress
 import com.dlna.tvplayer.ui.MediaTitleUi
 import com.dlna.tvplayer.ui.MiniPlayerHost
 import com.dlna.tvplayer.ui.home.CoverQuery
+import com.dlna.tvplayer.ui.home.CoverRequest
 import com.dlna.tvplayer.ui.home.PosterLoader
 import com.dlna.tvplayer.ui.player.PlayerActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
- * 影视介绍页：封面、年份/类型、豆瓣评分、导演演员、简介与热门影评，醒目“立即播放”按钮。
- * 有封面与简介时从首页进入，影评缺失时显示“暂无影评”；播放由本页“立即播放”按钮开始。
+ * 影视详情 v2：沉浸式大图详情 + 两列影评网格 + 长评阅读层。
+ *
+ * 详情页根节点持有焦点，方向键与确认键全部由页面按状态分发；播放提示只是装饰，
+ * 确认键直接调用既有播放入口（含续播）。下键进入影评瀑布流（卡片始终显示全文，
+ * 方向键浏览并自动滚动），首行上键回到详情。跨屏切换后需松开方向键才会继续导航。
  */
 class DetailActivity : ComponentActivity() {
+
+    private enum class Screen { DETAIL, REVIEWS }
+
+    private enum class LoadState { LOADING, READY, FAILED }
 
     private lateinit var binding: ActivityDetailBinding
     private lateinit var miniPlayerHost: MiniPlayerHost
@@ -44,90 +71,715 @@ class DetailActivity : ComponentActivity() {
     private val container by lazy { (application as TvPlayerApp).container }
 
     private var mediaId = 0L
-    private var cacheKey = ""
     private var rawFileName = ""
+    private var fallbackTitle = ""
     private var rawTitleOnly = false
     private var durationMs: Long? = null
-    private var albumArtUrl: String? = null
+    private var request: CoverRequest? = null
+
+    private var screen = Screen.DETAIL
+    private var loadState = LoadState.LOADING
+    private var reviews: List<MediaReview> = emptyList()
+    private var reviewsRefreshing = false
+    private var currentMeta: MediaMetadata? = null
+    private var reviewsLoadingMore = false
+    private var reviewsExhausted = false
+
+    private var displayTitle = ""
+    private var reviewSelected = 0
+    private var lastReviewIndex = 0
+    private val reviewCardBindings = ArrayList<ItemReviewCardBinding>()
+    private val reviewCardIds = ArrayList<String>()
+    private var reviewCardsDirty = true
+    private var confirmPending = false
+    private var releaseLatchKey = 0
+
+    private var resumeAvailable = false
+    private var playLaunching = false
+
     private var coverMediaKey: String? = null
+    private var loadedBackdropUrl: String? = null
+    private var backdropUrls: List<String> = emptyList()
+    private var backdropSlideJob: Job? = null
+    private var currentBackdropBitmap: Bitmap? = null
+    private var activityStarted = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityDetailBinding.inflate(layoutInflater)
         setContentView(binding.root)
         applyImmersiveMode()
+        applyDesignMetrics()
+
         posterLoader = PosterLoader(
             cache = container.mediaCache,
             metadataRepository = container.mediaMetadata,
             coverStore = container.coverStore,
         )
-        miniPlayerHost = MiniPlayerHost(
-            activity = this,
-            binding = ViewMiniPlayerBinding.bind(binding.root.findViewById(R.id.mini_player)),
-            session = container.playback,
-        )
+        miniPlayerHost = MiniPlayerHost(this, binding.miniPlayer, container.playback)
+
         mediaId = intent.getLongExtra(EXTRA_MEDIA_ID, 0L)
-        cacheKey = intent.getStringExtra(EXTRA_CACHE_KEY).orEmpty()
-        val fallbackTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         rawFileName = intent.getStringExtra(EXTRA_FILE_NAME).orEmpty()
+        fallbackTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         rawTitleOnly = intent.getBooleanExtra(EXTRA_RAW_TITLE_ONLY, false)
         durationMs = intent.getLongExtra(EXTRA_DURATION_MS, 0L).takeIf { it > 0L }
-        albumArtUrl = intent.getStringExtra(EXTRA_ALBUM_ART_URL)?.takeIf { it.isNotBlank() }
-        val initialTitle = rawFileName.ifBlank { fallbackTitle }
-        if (rawTitleOnly) {
-            MediaTitleUi.show(binding.detailTitle, binding.detailFile, MediaTitleUi.rawDisplay(initialTitle))
-        } else {
-            MediaTitleUi.bind(
-                binding.detailTitle,
-                binding.detailFile,
-                initialTitle,
-            )
-        }
-        binding.detailPlayButton.setOnClickListener {
-            if (mediaId > 0L) PlayerActivity.start(this, mediaId)
-        }
-        binding.detailPlayButton.post { binding.detailPlayButton.requestFocus() }
+        request = CoverQuery.fromTitle(rawFileName.ifBlank { fallbackTitle }, durationMs)
+
+        initBrand()
+        renderTitle(null)
+        updatePlayPrompt()
+        binding.detailRoot.setOnClickListener { playCurrent() }
+        binding.detailRoot.post { binding.detailRoot.requestFocus() }
+
+        onBackPressedDispatcher.addCallback(this) { handleBack() }
+
         observeCoverUpdates()
         loadSavedCover()
-        loadMetadata(fallbackTitle)
+        refreshPlayState()
+        renderReviews()
+        loadMetadata()
     }
 
-    @android.annotation.SuppressLint("RestrictedApi")
+    // ---------------- 按键契约 ----------------
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val step = (resources.displayMetrics.density * 56f).toInt()
-        val dy = when (event.keyCode) {
-            KeyEvent.KEYCODE_DPAD_DOWN -> step
-            KeyEvent.KEYCODE_DPAD_UP -> -step
-            else -> 0
+        val code = event.keyCode
+        val action = event.action
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) {
+            return super.dispatchKeyEvent(event)
         }
-        if (dy != 0) {
+
+        // 切屏那一次按住的键：只拦长按产生的重复事件，松开后再导航；
+        // 新的一次点按（repeatCount=0）视为已松开，避免抬起事件丢失后卡住一次按键。
+        if (releaseLatchKey != 0 && code == releaseLatchKey) {
+            if (action == KeyEvent.ACTION_UP || event.repeatCount == 0) {
+                releaseLatchKey = 0
+            } else {
+                return true
+            }
+        }
+
+        if (isBackKey(code)) {
+            if (action == KeyEvent.ACTION_UP) handleBack()
+            return true
+        }
+
+        val handled = when (screen) {
+            Screen.DETAIL -> handleDetailKey(event)
+            Screen.REVIEWS -> handleReviewsKey(event)
+        }
+        return handled || super.dispatchKeyEvent(event)
+    }
+
+    private fun handleDetailKey(event: KeyEvent): Boolean {
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER,
+            KeyEvent.KEYCODE_BUTTON_A,
+            -> {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (event.repeatCount == 0) confirmPending = true
+                } else if (confirmPending) {
+                    confirmPending = false
+                    playCurrent()
+                }
+                true
+            }
+
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    showReviewScreen()
+                }
+                true
+            }
+
+            // 详情页只响应下键与确认，其余方向忽略。
+            KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_DPAD_LEFT,
+            KeyEvent.KEYCODE_DPAD_RIGHT,
+            -> true
+
+            else -> false
+        }
+    }
+
+    private fun handleReviewsKey(event: KeyEvent): Boolean {
+        val code = event.keyCode
+        if (isConfirmKey(code)) {
             if (event.action == KeyEvent.ACTION_DOWN) {
-                binding.detailScroll.scrollBy(0, dy)
-                binding.detailPlayButton.requestFocus()
+                if (event.repeatCount == 0) confirmPending = true
+            } else if (confirmPending) {
+                confirmPending = false
+                // 卡片始终显示全文，确认键不再展开；仅加载失败时用于重试。
+                if (reviews.isEmpty() && !reviewsLoading() && loadState == LoadState.FAILED) {
+                    retryLoad()
+                }
             }
             return true
         }
-        return super.dispatchKeyEvent(event)
+
+        if (reviews.isEmpty()) {
+            return when (code) {
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) leaveReviewScreen()
+                    true
+                }
+
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT,
+                -> true
+
+                else -> false
+            }
+        }
+
+        val move = when (code) {
+            KeyEvent.KEYCODE_DPAD_UP -> ReviewMove.UP
+            KeyEvent.KEYCODE_DPAD_DOWN -> ReviewMove.DOWN
+            KeyEvent.KEYCODE_DPAD_LEFT -> ReviewMove.LEFT
+            KeyEvent.KEYCODE_DPAD_RIGHT -> ReviewMove.RIGHT
+            else -> return false
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            val target = DetailReviewPolicy.move(reviewSelected, move, reviews.size)
+            if (target == DetailReviewPolicy.LEAVE_GRID) {
+                leaveReviewScreen()
+            } else if (target != reviewSelected) {
+                reviewSelected = target
+                renderReviewSelection()
+            } else if (move == ReviewMove.DOWN) {
+                // 已在末尾：若有更多影评则增量抓取。
+                maybeLoadMoreReviews()
+            }
+        }
+        return true
     }
 
-    /** 封面只读本地已保存版本；后台封面完成后通过版本更新事件刷新。 */
+    private fun isConfirmKey(code: Int): Boolean = code == KeyEvent.KEYCODE_DPAD_CENTER ||
+        code == KeyEvent.KEYCODE_ENTER ||
+        code == KeyEvent.KEYCODE_NUMPAD_ENTER ||
+        code == KeyEvent.KEYCODE_BUTTON_A
+
+    private fun isBackKey(code: Int): Boolean =
+        code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE
+
+    private fun handleBack() {
+        confirmPending = false
+        when (screen) {
+            Screen.DETAIL -> finish()
+            Screen.REVIEWS -> leaveReviewScreen()
+        }
+    }
+
+    // ---------------- 屏幕切换 ----------------
+
+    private fun showReviewScreen() {
+        if (screen != Screen.DETAIL) return
+        confirmPending = false
+        screen = Screen.REVIEWS
+        releaseLatchKey = KeyEvent.KEYCODE_DPAD_DOWN
+        reviewSelected = lastReviewIndex.coerceIn(0, (reviews.size - 1).coerceAtLeast(0))
+
+        binding.reviewScreen.animate().cancel()
+        binding.reviewScreen.visibility = View.VISIBLE
+        binding.reviewScreen.alpha = 0f
+        binding.reviewScreen.translationY = px(SCREEN_TRANSLATION_DESIGN_PX).toFloat()
+        binding.reviewScreen.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(SCREEN_TRANSITION_MS)
+            .start()
+        renderReviews()
+        maybeLoadMoreReviews()
+
+        binding.detailScreen.animate().cancel()
+        binding.detailScreen.animate()
+            .alpha(0f)
+            .setDuration(SCREEN_TRANSITION_MS)
+            .withEndAction {
+                if (screen != Screen.DETAIL) binding.detailScreen.visibility = View.INVISIBLE
+            }
+            .start()
+    }
+
+    private fun leaveReviewScreen() {
+        if (screen != Screen.REVIEWS) return
+        lastReviewIndex = reviewSelected
+        confirmPending = false
+        screen = Screen.DETAIL
+        releaseLatchKey = KeyEvent.KEYCODE_DPAD_UP
+
+        binding.detailScreen.animate().cancel()
+        binding.detailScreen.visibility = View.VISIBLE
+        binding.detailScreen.alpha = 0f
+        binding.detailScreen.animate()
+            .alpha(1f)
+            .setDuration(SCREEN_TRANSITION_MS)
+            .start()
+
+        binding.reviewScreen.animate().cancel()
+        binding.reviewScreen.animate()
+            .alpha(0f)
+            .setDuration(SCREEN_TRANSITION_MS)
+            .withEndAction {
+                if (screen != Screen.REVIEWS) {
+                    binding.reviewScreen.visibility = View.GONE
+                    binding.reviewScreen.alpha = 1f
+                }
+            }
+            .start()
+        binding.detailRoot.requestFocus()
+    }
+
+    // ---------------- 元数据与影评 ----------------
+
+    private fun loadMetadata(forceRefresh: Boolean = false) {
+        val req = request
+        if (req == null) {
+            loadState = LoadState.READY
+            renderReviews()
+            return
+        }
+        uiScope.launch {
+            if (forceRefresh) {
+                loadState = LoadState.LOADING
+                renderReviews()
+            }
+            val cached = if (forceRefresh) {
+                null
+            } else {
+                withContext(Dispatchers.IO) { container.mediaMetadata.peek(req) }
+            }
+            if (cached?.found == true) {
+                loadState = LoadState.READY
+                render(cached)
+            }
+
+            val fetched = withContext(Dispatchers.IO) {
+                if (forceRefresh) {
+                    container.mediaMetadata.refresh(req)
+                    container.mediaMetadata.peek(req)
+                } else {
+                    container.mediaMetadata.getOrFetch(req)
+                }
+            }
+            if (fetched != null && fetched.found) {
+                loadState = LoadState.READY
+                render(fetched)
+                if (fetched.reviewsRevision < MediaMetadata.REVIEWS_REVISION) {
+                    reviewsRefreshing = true
+                    renderReviews()
+                    val refreshed = withContext(Dispatchers.IO) {
+                        container.mediaMetadata.refreshReviewsIfStale(req, fetched)
+                    }
+                    reviewsRefreshing = false
+                    if (refreshed != null) {
+                        render(refreshed)
+                    } else {
+                        renderReviews()
+                    }
+                }
+            } else if (cached?.found != true) {
+                loadState = LoadState.FAILED
+                render(null)
+            }
+        }
+    }
+
+    private fun retryLoad() {
+        if (loadState != LoadState.FAILED) return
+        loadState = LoadState.LOADING
+        renderReviews()
+        loadMetadata(forceRefresh = true)
+    }
+
+    private fun render(meta: MediaMetadata?) {
+        val found = meta?.takeIf { it.found }
+        currentMeta = found
+        reviewsExhausted = found?.reviewsExhausted ?: false
+        renderTitle(found)
+        renderDetailInfo(found)
+        applyReviews(found?.reviews.orEmpty())
+        loadBackdrop(found)
+        updatePlayPrompt()
+        renderReviews()
+    }
+
+    private fun renderTitle(meta: MediaMetadata?) {
+        val raw = rawFileName.ifBlank { fallbackTitle }
+        val cleaned = request?.title ?: raw
+        val online = meta?.title?.trim()
+        val display = MediaTitleUi.crossDisplay(raw, online).name
+        val title = if (rawTitleOnly) {
+            MediaTitleUi.rawDisplay(raw).name
+        } else {
+            display.takeIf { it.isNotBlank() && it != raw.trim() } ?: cleaned
+        }
+        displayTitle = title
+        binding.detailTitle.text = title
+        binding.detailTitle.setTextSize(
+            TypedValue.COMPLEX_UNIT_SP,
+            sp(DetailReviewPolicy.titleDesignSizePx(title)),
+        )
+        renderReviewHeader()
+    }
+
+    private fun renderDetailInfo(meta: MediaMetadata?) {
+        val original = meta?.originalTitle?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals(displayTitle, ignoreCase = true) && it.length <= MAX_ORIGINAL_TITLE_LENGTH }
+        binding.detailOriginalTitle.text = original.orEmpty()
+        binding.detailOriginalTitle.visibility = if (original == null) View.GONE else View.VISIBLE
+
+        val metaText = buildMetaLine(meta)
+        binding.detailMeta.text = metaText
+        binding.detailMeta.visibility = if (metaText == null) View.GONE else View.VISIBLE
+
+        val castText = buildCastLine(meta)
+        binding.detailCast.text = castText
+        binding.detailCast.visibility = if (castText == null) View.GONE else View.VISIBLE
+
+        val intro = meta?.episodeOverview?.trim()?.takeIf { it.isNotEmpty() }
+            ?: meta?.intro?.trim()?.takeIf { it.isNotEmpty() }
+        binding.detailIntro.text = intro.orEmpty()
+        binding.detailIntro.visibility = if (intro == null) View.GONE else View.VISIBLE
+    }
+
+    private fun buildMetaLine(meta: MediaMetadata?): CharSequence? {
+        if (meta == null) return null
+        val segments = ArrayList<Pair<String, Boolean>>()
+        meta.rating?.let {
+            segments += String.format(Locale.US, "★ %.1f", it) to true
+        }
+        meta.year?.let { segments += it.toString() to false }
+        val seasonEpisode = buildList {
+            meta.seasonNumber?.let { add(getString(R.string.detail_season, it)) }
+            meta.episodeNumber?.let { add(getString(R.string.detail_episode, it)) }
+        }
+        if (seasonEpisode.isNotEmpty()) segments += seasonEpisode.joinToString(" ") to false
+        meta.durations?.trim()?.takeIf { it.isNotEmpty() }?.let { segments += it to false }
+        val genres = meta.genres.map { it.trim() }.filter { it.isNotEmpty() }.take(3)
+        if (genres.isNotEmpty()) segments += genres.joinToString(" / ") to false
+        if (segments.isEmpty()) return null
+
+        val text = SpannableStringBuilder()
+        segments.forEachIndexed { index, (value, isRating) ->
+            if (index > 0) {
+                val start = text.length
+                text.append("　·　")
+                text.setSpan(
+                    ForegroundColorSpan(color(R.color.detail_text_secondary)),
+                    start,
+                    text.length,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+            val start = text.length
+            text.append(value)
+            text.setSpan(
+                ForegroundColorSpan(color(if (isRating) R.color.detail_gold else R.color.detail_text_body)),
+                start,
+                text.length,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        return text
+    }
+
+    private fun buildCastLine(meta: MediaMetadata?): CharSequence? {
+        val actors = meta?.actors.orEmpty()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(MAX_CAST)
+        if (actors.isEmpty()) return null
+        val label = getString(R.string.detail_cast_label)
+        val text = SpannableStringBuilder(label)
+        text.setSpan(
+            ForegroundColorSpan(color(R.color.detail_text_secondary)),
+            0,
+            label.length,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        actors.forEach {
+            text.append('　')
+            text.append(it)
+        }
+        text.setSpan(
+            ForegroundColorSpan(color(R.color.detail_text_body)),
+            label.length,
+            text.length,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        return text
+    }
+
+    private fun applyReviews(incoming: List<MediaReview>) {
+        val selectedId = reviews.getOrNull(reviewSelected)?.let(DetailReviewPolicy::stableId)
+        reviews = DetailReviewPolicy.mergeReviews(reviews, incoming)
+        if (selectedId != null) {
+            val index = reviews.indexOfFirst { DetailReviewPolicy.stableId(it) == selectedId }
+            if (index >= 0) reviewSelected = index
+        }
+        reviewSelected = reviewSelected.coerceIn(0, (reviews.size - 1).coerceAtLeast(0))
+        reviewCardsDirty = true
+    }
+
+    private fun reviewsLoading(): Boolean =
+        loadState == LoadState.LOADING ||
+            (loadState == LoadState.READY && reviews.isEmpty() && reviewsRefreshing)
+
+    private fun renderReviews() {
+        renderReviewHeader()
+        val count = reviews.size
+        val loading = reviewsLoading()
+
+        binding.reviewScroll.visibility = if (count > 0) View.VISIBLE else View.GONE
+        binding.reviewState.visibility = if (count > 0) View.GONE else View.VISIBLE
+        binding.reviewStatus.text = when {
+            loading -> getString(R.string.detail_reviews_loading)
+            loadState == LoadState.FAILED -> getString(R.string.detail_reviews_failed)
+            else -> getString(R.string.detail_no_reviews)
+        }
+        binding.reviewRetry.visibility =
+            if (count == 0 && !loading && loadState == LoadState.FAILED) View.VISIBLE else View.GONE
+
+        binding.reviewCount.text = String.format(Locale.US, "%02d", count)
+        binding.reviewCount.visibility = if (count > 0) View.VISIBLE else View.GONE
+
+        renderReviewCards(smoothScroll = false)
+        updateReviewHint()
+    }
+
+    private fun renderReviewHeader() {
+        val text = SpannableStringBuilder()
+        val brand = getString(R.string.detail_brand)
+        val cineEnd = minOf(4, brand.length)
+        text.append(brand)
+        text.setSpan(
+            ForegroundColorSpan(color(R.color.detail_brand_mint)),
+            0,
+            cineEnd,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        text.setSpan(
+            ForegroundColorSpan(Color.WHITE),
+            cineEnd,
+            brand.length,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        val slashStart = text.length
+        text.append("　/　")
+        text.setSpan(
+            ForegroundColorSpan(color(R.color.detail_text_secondary)),
+            slashStart,
+            text.length,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        val titleStart = text.length
+        text.append(displayTitle)
+        text.setSpan(
+            ForegroundColorSpan(color(R.color.detail_text_primary)),
+            titleStart,
+            text.length,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        binding.reviewBrand.text = text
+    }
+
+    /** 两列瀑布流：所有影评按索引交替分到左右列，纵向滚动查看，不再翻页。 */
+    private fun renderReviewCards(smoothScroll: Boolean) {
+        if (reviewCardsDirty) {
+            rebuildReviewCards()
+            reviewCardsDirty = false
+        }
+        reviewCardBindings.forEachIndexed { index, card ->
+            bindReviewCard(card, reviews[index], index == reviewSelected)
+        }
+        scrollSelectedIntoView(smoothScroll)
+    }
+
+    /**
+     * 重建卡片：已有前缀完全一致（增量追加影评）时只往两列末尾追加新卡片，
+     * 不重建已有视图，避免滚动位置与选中项跳动；否则整体重建。
+     */
+    private fun rebuildReviewCards() {
+        val ids = reviews.map(DetailReviewPolicy::stableId)
+        val appendOnly = reviewCardIds.isNotEmpty() &&
+            ids.size >= reviewCardIds.size &&
+            reviewCardIds.indices.all { ids[it] == reviewCardIds[it] }
+        if (!appendOnly) {
+            binding.reviewColumn0.removeAllViews()
+            binding.reviewColumn1.removeAllViews()
+            reviewCardBindings.clear()
+            reviewCardIds.clear()
+        }
+        for (index in reviewCardIds.size until reviews.size) {
+            val column = if (DetailReviewPolicy.columnOf(index) == 0) {
+                binding.reviewColumn0
+            } else {
+                binding.reviewColumn1
+            }
+            val card = ItemReviewCardBinding.inflate(layoutInflater, column, false)
+            applyReviewCardMetrics(card)
+            bindReviewCard(card, reviews[index], false)
+            column.addView(card.root)
+            reviewCardBindings += card
+            reviewCardIds += ids[index]
+        }
+    }
+
+    /** 仅切换高亮卡片，并把选中卡片滚入可视区域。 */
+    private fun renderReviewSelection() {
+        if (reviewCardsDirty) {
+            renderReviewCards(smoothScroll = true)
+            return
+        }
+        reviewCardBindings.forEachIndexed { index, card ->
+            bindReviewCard(card, reviews[index], index == reviewSelected)
+        }
+        scrollSelectedIntoView(smooth = true)
+        maybeLoadMoreReviews()
+    }
+
+    /**
+     * 浏览到瀑布流末尾附近时后台增量抓取下一页影评，抓到的条目按顺序追加到列表末尾，
+     * 不打断当前浏览与选中；没有更多、整页重复或达到上限后停止请求。
+     */
+    private fun maybeLoadMoreReviews() {
+        if (reviewsLoadingMore || reviewsExhausted) return
+        if (screen != Screen.REVIEWS) return
+        val count = reviews.size
+        if (count == 0 || reviewSelected < count - REVIEW_PREFETCH_COUNT) return
+        val req = request ?: return
+        val meta = currentMeta ?: return
+        reviewsLoadingMore = true
+        uiScope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                container.mediaMetadata.loadMoreReviews(req, meta)
+            }
+            reviewsLoadingMore = false
+            if (updated == null) return@launch
+            currentMeta = updated
+            reviewsExhausted = updated.reviewsExhausted
+            if (updated.reviews.size > reviews.size) {
+                applyReviews(updated.reviews)
+                renderReviews()
+                if (screen == Screen.REVIEWS) maybeLoadMoreReviews()
+            }
+        }
+    }
+
+    private fun scrollSelectedIntoView(smooth: Boolean) {
+        val card = reviewCardBindings.getOrNull(reviewSelected) ?: return
+        binding.reviewScroll.post {
+            if (screen != Screen.REVIEWS) return@post
+            val root = card.root
+            val column = root.parent as? View ?: return@post
+            val viewport = binding.reviewScroll.height
+            if (viewport <= 0 || root.height <= 0) {
+                binding.reviewScroll.post { scrollSelectedIntoView(smooth) }
+                return@post
+            }
+            val top = column.top + root.top
+            val bottom = top + root.height
+            val current = binding.reviewScroll.scrollY
+            val rawTarget = when {
+                top < current -> top
+                bottom > current + viewport -> bottom - viewport
+                else -> current
+            }
+            val maxScroll = (binding.reviewCards.height - viewport).coerceAtLeast(0)
+            val target = rawTarget.coerceIn(0, maxScroll)
+            if (target == current) return@post
+            if (smooth) {
+                binding.reviewScroll.smoothScrollTo(0, target)
+            } else {
+                binding.reviewScroll.scrollTo(0, target)
+            }
+        }
+    }
+
+    private fun bindReviewCard(card: ItemReviewCardBinding, review: MediaReview, selected: Boolean) {
+        val author = review.author.trim().ifBlank { getString(R.string.detail_review_anonymous) }
+        card.reviewAuthor.text = author
+
+        val source = review.source.trim()
+        card.reviewSource.text = source
+        card.reviewSource.visibility = if (source.isEmpty()) View.GONE else View.VISIBLE
+
+        val date = review.time.orEmpty().trim()
+        card.reviewDate.text = date
+        card.reviewDate.visibility = if (date.isEmpty()) View.GONE else View.VISIBLE
+
+        val stars = review.stars ?: 0
+        if (stars > 0) {
+            card.reviewRating.text = getString(R.string.detail_review_rating, (stars * 2).coerceIn(0, 10))
+            card.reviewRating.visibility = View.VISIBLE
+        } else {
+            card.reviewRating.visibility = View.GONE
+        }
+
+        card.reviewSummary.text = review.content.trim()
+
+        val votes = review.votes ?: 0
+        card.reviewVotes.text = if (votes > 0) getString(R.string.detail_review_votes, votes) else ""
+        card.reviewVotes.visibility = if (votes > 0) View.VISIBLE else View.GONE
+        card.root.isSelected = selected
+    }
+
+    private fun updateReviewHint() {
+        val count = reviews.size
+        binding.detailReviewHint.text = if (count > 0) {
+            getString(R.string.detail_review_hint_count, count)
+        } else {
+            getString(R.string.detail_review_hint)
+        }
+    }
+
+    private fun updatePlayPrompt() {
+        val text = getString(
+            if (resumeAvailable) R.string.detail_continue_play else R.string.detail_play_movie,
+        )
+        binding.detailPlay.text = text
+        binding.detailPlay.contentDescription = text
+    }
+
+    // ---------------- 播放 ----------------
+
+    private fun playCurrent() {
+        if (mediaId <= 0L || playLaunching) return
+        playLaunching = true
+        binding.detailPlay.postDelayed({ playLaunching = false }, PLAY_START_LOCK_MS)
+        PlayerActivity.start(this, mediaId)
+    }
+
+    /** 查询续播进度：有未看完进度时播放提示改为“继续播放”；播放器返回后刷新。 */
+    private fun refreshPlayState() {
+        val id = mediaId
+        uiScope.launch {
+            val watch = withContext(Dispatchers.IO) {
+                if (id > 0L) container.watchStore.find(id) else null
+            }
+            resumeAvailable = watch != null &&
+                PlaybackProgress.shouldOfferResume(watch.positionMs, watch.durationMs)
+            updatePlayPrompt()
+        }
+    }
+
+    // ---------------- 背景与封面 ----------------
+
     private fun loadSavedCover() {
         uiScope.launch {
-            val resolved = withContext(Dispatchers.IO) { resolveCoverTarget() }
-            if (resolved == null) {
-                binding.detailCover.setImageDrawable(null)
-                binding.detailBackdrop.setImageDrawable(null)
-                return@launch
-            }
+            val resolved = withContext(Dispatchers.IO) { resolveCoverTarget() } ?: return@launch
             val (mediaKey, target) = resolved
             coverMediaKey = mediaKey
             val record = withContext(Dispatchers.IO) { container.coverStore.record(mediaKey) }
             val version = record?.version ?: 0
             if (version > 0) {
-                showSavedCover(mediaKey, version)
+                showSavedBackdrop(mediaKey, version, record)
             } else {
-                binding.detailCover.setImageDrawable(null)
-                binding.detailBackdrop.setImageDrawable(null)
                 container.coverEngine.enqueueAuto(target, COVER_VISIBLE_PRIORITY)
             }
         }
@@ -136,141 +788,129 @@ class DetailActivity : ComponentActivity() {
     private fun observeCoverUpdates() {
         uiScope.launch {
             container.coverEngine.updates.collect { update ->
-                if (update.mediaKey == coverMediaKey) showSavedCover(update.mediaKey, update.version)
+                if (update.mediaKey != coverMediaKey) return@collect
+                val record = withContext(Dispatchers.IO) { container.coverStore.record(update.mediaKey) }
+                showSavedBackdrop(update.mediaKey, update.version, record)
             }
         }
     }
 
-    private fun showSavedCover(mediaKey: String, version: Int) {
+    /**
+     * 本地已保存封面只作背景回退：仅在横版（视频帧/横版剧照）时使用，
+     * 竖版海报不拉伸铺满，改为保留暗色渐变背景。
+     */
+    private fun showSavedBackdrop(mediaKey: String, version: Int, record: CoverRecord?) {
+        if (record == null || record.width <= record.height) return
         uiScope.launch {
-            val bitmap = posterLoader.loadSaved(mediaKey, version, COVER_TARGET_W, COVER_TARGET_H) ?: return@launch
-            if (coverMediaKey != mediaKey) return@launch
-            binding.detailCover.setImageBitmap(bitmap)
-            binding.detailBackdrop.setImageBitmap(bitmap)
+            val bitmap = posterLoader.loadSaved(
+                mediaKey,
+                version,
+                BACKDROP_TARGET_W,
+                BACKDROP_TARGET_H,
+                COVER_VISIBLE_PRIORITY,
+            ) ?: return@launch
+            if (coverMediaKey != mediaKey || loadedBackdropUrl != null) return@launch
+            showBackdrop(bitmap)
         }
     }
 
     private fun resolveCoverTarget(): Pair<String, CoverTarget>? {
         val media = container.mediaStore.byId(mediaId) ?: return null
         val device = container.deviceStore.byId(media.deviceId) ?: return null
-        val titles = container.mediaStore.directoryTitles(media.deviceId)
-        val parents = container.mediaStore.directoryParents(media.deviceId)
         return CoverTargets.resolve(
             coverStore = container.coverStore,
             media = media,
             deviceUdn = device.udn,
-            directoryTitles = titles,
-            directoryParents = parents,
+            directoryTitles = container.mediaStore.directoryTitles(media.deviceId),
+            directoryParents = container.mediaStore.directoryParents(media.deviceId),
             controlUrl = device.controlUrl,
         )
     }
 
-    private fun loadMetadata(fallbackTitle: String) {
-        uiScope.launch {
-            val request = CoverQuery.fromTitle(rawFileName.ifBlank { fallbackTitle }, durationMs)
-            val meta = withContext(Dispatchers.IO) {
-                val cached = request?.let { container.mediaMetadata.peek(it) }
-                cached ?: request?.let { container.mediaMetadata.getOrFetch(it) }
-            }
-            render(meta, fallbackTitle)
-            if (meta != null && meta.found && meta.reviewsRevision < MediaMetadata.REVIEWS_REVISION) {
-                uiScope.launch {
-                    val refreshed = withContext(Dispatchers.IO) {
-                        container.mediaMetadata.refreshReviewsIfStale(request, meta)
-                    }
-                    if (refreshed != null) render(refreshed, fallbackTitle)
+    /**
+     * 背景图依次使用：剧集单集剧照 / TMDB 横版背景，缺失时保留已显示的横版封面帧，
+     * 都没有时停在暗色渐变。多张背景按序轮播并交叉淡入。
+     */
+    private fun loadBackdrop(meta: MediaMetadata?) {
+        val urls = buildList {
+            meta?.episodeStillUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            meta?.backdropUrls.orEmpty()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .forEach { add(it) }
+            meta?.backdropUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+        }.distinct()
+        if (urls == backdropUrls) return
+        backdropUrls = urls
+        backdropSlideJob?.cancel()
+        if (activityStarted && urls.isNotEmpty()) startBackdropCarousel()
+    }
+
+    private fun startBackdropCarousel() {
+        backdropSlideJob?.cancel()
+        val urls = backdropUrls
+        if (urls.isEmpty()) return
+        backdropSlideJob = uiScope.launch {
+            var index = 0
+            while (isActive) {
+                val url = urls[index % urls.size]
+                val bitmap = withContext(Dispatchers.IO) {
+                    posterLoader.load(url, BACKDROP_TARGET_W, BACKDROP_TARGET_H, COVER_VISIBLE_PRIORITY)
                 }
+                if (!isActive) return@launch
+                if (bitmap != null) {
+                    loadedBackdropUrl = url
+                    showBackdrop(bitmap)
+                }
+                if (urls.size <= 1) break
+                index = (index + 1) % urls.size
+                delay(BACKDROP_INTERVAL_MS)
             }
         }
     }
 
-    private fun render(meta: MediaMetadata?, fallbackTitle: String) {
-        val raw = rawFileName.ifBlank { fallbackTitle }
-        if (rawTitleOnly) {
-            MediaTitleUi.show(binding.detailTitle, binding.detailFile, MediaTitleUi.rawDisplay(raw))
+    private fun showBackdrop(bitmap: Bitmap) {
+        val previous = currentBackdropBitmap
+        currentBackdropBitmap = bitmap
+        if (previous != null && previous !== bitmap) {
+            val transition = TransitionDrawable(
+                arrayOf(BitmapDrawable(resources, previous), BitmapDrawable(resources, bitmap)),
+            )
+            transition.isCrossFadeEnabled = true
+            binding.detailBackdrop.setImageDrawable(transition)
+            transition.startTransition(BACKDROP_FADE_MS)
         } else {
-            val online = meta?.takeIf { it.found }?.title?.trim()?.takeIf { it.isNotEmpty() }
-                ?: fallbackTitle.takeIf { it.isNotBlank() && it.trim() != raw }
-            MediaTitleUi.bind(binding.detailTitle, binding.detailFile, raw, online)
-        }
-        val metaParts = buildList {
-            meta?.year?.let { add(it.toString()) }
-            if (!meta?.genres.isNullOrEmpty()) add(meta.genres.joinToString(" / "))
-            meta?.durations?.takeIf { it.isNotBlank() }?.let { add(it) }
-            if (!meta?.countries.isNullOrEmpty()) add(meta.countries.joinToString(" / "))
-        }
-        binding.detailMeta.text = metaParts.joinToString(" · ")
-        binding.detailMeta.visibility = if (metaParts.isEmpty()) View.GONE else View.VISIBLE
-
-        val rating = meta?.rating
-        binding.detailRatingRow.visibility = if (rating == null) View.GONE else View.VISIBLE
-        if (rating != null) {
-            binding.detailRatingValue.text = String.format(java.util.Locale.US, "%.1f", rating)
-            binding.detailRatingCount.text = meta.ratingCount?.takeIf { it > 0 }
-                ?.let { getString(R.string.detail_rating_count, formatCount(it)) }
-                .orEmpty()
-        }
-
-        val credits = buildList {
-            meta?.directors?.takeIf { it.isNotEmpty() }?.let {
-                add(getString(R.string.detail_director, it.take(3).joinToString(" / ")))
-            }
-            meta?.actors?.takeIf { it.isNotEmpty() }?.let {
-                add(getString(R.string.detail_actors, it.take(5).joinToString(" / ")))
-            }
-        }
-        binding.detailCredits.text = credits.joinToString("\n")
-        binding.detailCredits.visibility = if (credits.isEmpty()) View.GONE else View.VISIBLE
-
-        val intro = meta?.intro?.trim().orEmpty()
-        binding.detailIntro.text = intro.ifBlank { getString(R.string.detail_no_intro) }
-
-        val reviews = meta?.reviews.orEmpty().filter { it.content.isNotBlank() }
-        binding.detailReviewsContainer.removeAllViews()
-        reviews.forEach { addReviewView(it) }
-        binding.detailNoReviews.visibility = if (reviews.isEmpty()) View.VISIBLE else View.GONE
-    }
-
-    private fun addReviewView(review: MediaReview) {
-        val item = ItemDetailReviewBinding.inflate(layoutInflater, binding.detailReviewsContainer, false)
-        val header = buildList {
-            review.source.takeIf { it.isNotBlank() }?.let { add(it) }
-            review.stars?.takeIf { it > 0 }?.let { add("★".repeat(it.coerceIn(0, 5))) }
-            if (review.author.isNotBlank()) add(review.author)
-            review.votes?.takeIf { it > 0 }?.let { add(getString(R.string.detail_review_votes, it)) }
-            review.time?.takeIf { it.isNotBlank() }?.let { add(it) }
-        }.joinToString("  ")
-        item.reviewHeader.text = header
-        item.reviewContent.text = review.content
-        binding.detailReviewsContainer.addView(item.root)
-    }
-
-    private fun formatCount(count: Int): String {
-        if (count < 10000) return count.toString()
-        val value = count / 10000.0
-        return if (value >= 10) {
-            String.format(java.util.Locale.US, "%.0f万", value)
-        } else {
-            String.format(java.util.Locale.US, "%.1f万", value)
+            binding.detailBackdrop.setImageBitmap(bitmap)
         }
     }
+
+    // ---------------- 生命周期 ----------------
 
     override fun onStart() {
         super.onStart()
+        activityStarted = true
         miniPlayerHost.onStart()
+        if (backdropUrls.isNotEmpty()) startBackdropCarousel()
     }
 
     override fun onResume() {
         super.onResume()
+        playLaunching = false
         miniPlayerHost.onResume()
+        binding.detailRoot.requestFocus()
+        refreshPlayState()
     }
 
     override fun onPause() {
+        confirmPending = false
         super.onPause()
         miniPlayerHost.onPause()
     }
 
     override fun onStop() {
+        activityStarted = false
+        backdropSlideJob?.cancel()
+        backdropSlideJob = null
         super.onStop()
         miniPlayerHost.onStop()
     }
@@ -278,6 +918,25 @@ class DetailActivity : ComponentActivity() {
     override fun onDestroy() {
         uiScope.cancel()
         super.onDestroy()
+    }
+
+    private fun initBrand() {
+        val brand = getString(R.string.detail_brand)
+        val text = SpannableString(brand)
+        val cineEnd = minOf(4, brand.length)
+        text.setSpan(
+            ForegroundColorSpan(color(R.color.detail_brand_mint)),
+            0,
+            cineEnd,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        text.setSpan(
+            ForegroundColorSpan(Color.WHITE),
+            cineEnd,
+            brand.length,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        binding.detailBrand.text = text
     }
 
     private fun applyImmersiveMode() {
@@ -302,10 +961,114 @@ class DetailActivity : ComponentActivity() {
         }
     }
 
+    private fun color(resId: Int): Int = ContextCompat.getColor(this, resId)
+
+    private val designScale: Float
+        get() = resources.displayMetrics.widthPixels / DESIGN_WIDTH_PX
+
+    private fun px(designPx: Int): Int = (designPx * designScale).roundToInt()
+
+    private fun sp(designPx: Int): Float = designPx * designScale / resources.displayMetrics.density
+
+    private fun setTextSize(view: TextView, designPx: Int) {
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(designPx))
+    }
+
+    private fun setTopMargin(view: View, designPx: Int) {
+        (view.layoutParams as ViewGroup.MarginLayoutParams).topMargin = px(designPx)
+        view.requestLayout()
+    }
+
+    private fun setStartMargin(view: View, designPx: Int) {
+        (view.layoutParams as ViewGroup.MarginLayoutParams).marginStart = px(designPx)
+        view.requestLayout()
+    }
+
+    private fun setBottomMargin(view: View, designPx: Int) {
+        (view.layoutParams as ViewGroup.MarginLayoutParams).bottomMargin = px(designPx)
+        view.requestLayout()
+    }
+
+    /**
+     * 设计稿为 1920×1080：所有边距、尺寸与字号按屏宽等比换算，
+     * 兼容 960dp（1080p@320dpi）、1280dp（1080p@240dpi）与 4K 电视。
+     */
+    private fun applyDesignMetrics() {
+        binding.detailScreen.setPadding(px(100), px(64), px(100), px(54))
+        setTextSize(binding.detailBrand, 28)
+        binding.detailInfo.layoutParams = binding.detailInfo.layoutParams.apply { width = px(1080) }
+
+        setTextSize(binding.detailOriginalTitle, 24)
+        setTopMargin(binding.detailOriginalTitle, 16)
+        setTextSize(binding.detailMeta, 28)
+        setTopMargin(binding.detailMeta, 44)
+        setTextSize(binding.detailCast, 28)
+        setTopMargin(binding.detailCast, 20)
+        setTextSize(binding.detailIntro, 28)
+        setTopMargin(binding.detailIntro, 32)
+        binding.detailIntro.layoutParams = binding.detailIntro.layoutParams.apply { width = px(820) }
+        binding.detailIntro.setLineSpacing(px(12).toFloat(), 1f)
+        setTextSize(binding.detailPlay, 32)
+        binding.detailPlay.layoutParams = binding.detailPlay.layoutParams.apply {
+            width = px(298)
+            height = px(82)
+        }
+        setTopMargin(binding.detailPlay, 44)
+        setTextSize(binding.detailReviewHint, 25)
+        setTopMargin(binding.detailReviewHint, 88)
+
+        binding.reviewContent.setPadding(px(100), px(64), px(100), px(54))
+        setTextSize(binding.reviewBrand, 28)
+        setTopMargin(binding.reviewHeadingRow, 36)
+        setTextSize(binding.reviewHeading, 54)
+        setTextSize(binding.reviewCount, 32)
+        setStartMargin(binding.reviewCount, 28)
+        setBottomMargin(binding.reviewCount, 6)
+        setTopMargin(binding.reviewBody, 48)
+        binding.reviewBody.layoutParams = binding.reviewBody.layoutParams.apply { height = px(706) }
+        // 两列瀑布流：列间距 28 设计像素，卡片高度随评论长短变化，仅保留最小高度。
+        setStartMargin(binding.reviewColumn1, 28)
+        setTextSize(binding.reviewStatus, 36)
+        setTextSize(binding.reviewRetry, 28)
+        setTopMargin(binding.reviewRetry, 28)
+        setTextSize(binding.reviewFooter, 25)
+
+    }
+
+    private fun applyReviewCardMetrics(card: ItemReviewCardBinding) {
+        card.root.minimumHeight = px(MIN_REVIEW_CARD_HEIGHT)
+        setBottomMargin(card.root, REVIEW_CARD_GAP)
+        card.root.setPadding(px(40), px(40), px(40), px(40))
+        setTextSize(card.reviewAuthor, 28)
+        card.reviewAuthor.maxWidth = px(300)
+        setTextSize(card.reviewSource, 22)
+        setStartMargin(card.reviewSource, 16)
+        setTextSize(card.reviewDate, 24)
+        setStartMargin(card.reviewDate, 32)
+        setTextSize(card.reviewRating, 28)
+        setStartMargin(card.reviewRating, 32)
+        setTextSize(card.reviewSummary, 28)
+        setTopMargin(card.reviewSummary, 20)
+        card.reviewSummary.setLineSpacing(px(10).toFloat(), 1f)
+        setTopMargin(card.reviewBottom, 16)
+        setTextSize(card.reviewVotes, 24)
+    }
+
     companion object {
-        private const val COVER_TARGET_W = 480
-        private const val COVER_TARGET_H = 720
+        private const val BACKDROP_TARGET_W = 1920
+        private const val BACKDROP_TARGET_H = 1080
+        private const val BACKDROP_INTERVAL_MS = 6_000L
+        private const val BACKDROP_FADE_MS = 600
         private const val COVER_VISIBLE_PRIORITY = 1_000_000L
+        private const val SCREEN_TRANSITION_MS = 220L
+        private const val MIN_REVIEW_CARD_HEIGHT = 220
+        private const val REVIEW_CARD_GAP = 26
+        private const val REVIEW_PREFETCH_COUNT = 4
+        private const val SCREEN_TRANSLATION_DESIGN_PX = 52
+        private const val DESIGN_WIDTH_PX = 1920f
+        private const val PLAY_START_LOCK_MS = 1_500L
+        private const val MAX_ORIGINAL_TITLE_LENGTH = 80
+        private const val MAX_CAST = 3
         private const val EXTRA_MEDIA_ID = "media_id"
         private const val EXTRA_CACHE_KEY = "cache_key"
         private const val EXTRA_TITLE = "title"
