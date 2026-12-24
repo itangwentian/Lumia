@@ -25,6 +25,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.dlna.tvplayer.R
 import com.dlna.tvplayer.TvPlayerApp
 import com.dlna.tvplayer.cover.CoverTargets
+import com.dlna.tvplayer.data.AdultDirectory
 import com.dlna.tvplayer.data.StoredMedia
 import com.dlna.tvplayer.databinding.ActivityPlayerBinding
 import com.dlna.tvplayer.playback.HoldSeekPolicy
@@ -118,6 +119,7 @@ class PlayerActivity : ComponentActivity() {
     private var playerTitleDurationMs: Long? = null
     private var playerTitleDisplay: MediaTitleUi.Display? = null
     private var playerTitleJob: Job? = null
+    private var rawTitleOnly = false
     private val seekPreviewThrottle = SeekPreviewThrottle()
 
     private val hideHandler = Handler(Looper.getMainLooper())
@@ -163,6 +165,7 @@ class PlayerActivity : ComponentActivity() {
             coverStore = container.coverStore,
         )
         titleResolver = MediaTitleResolver(container.mediaMetadata)
+        resolveAdultDirectory()
 
         applyImmersiveMode()
         setupPanelSize()
@@ -215,6 +218,7 @@ class PlayerActivity : ComponentActivity() {
             scope = lifecycleScope,
             onClick = { media -> switchToMedia(media.id) },
             coverResolver = { media -> resolveSavedCover(media) },
+            isRawTitleOnly = { rawTitleOnly },
         )
         binding.playerPlaylistList.layoutManager =
             LinearLayoutManager(this, RecyclerView.HORIZONTAL, false)
@@ -261,18 +265,49 @@ class PlayerActivity : ComponentActivity() {
 
     // ---------------- 会话状态渲染 ----------------
 
-    /** 顶栏片名：先显示本地解析结果，网络元数据返回后替换为交叉对比后的最优中文名。 */
+    /** 判断当前影片是否位于 ADULT 目录下；命中时顶栏与播放列表只显示原始文件名。 */
+    private fun resolveAdultDirectory() {
+        val currentId = mediaId
+        lifecycleScope.launch {
+            val adult = withContext(Dispatchers.IO) {
+                val media = container.mediaStore.byId(currentId) ?: return@withContext false
+                val titles = container.mediaStore.directoryTitles(media.deviceId)
+                val parents = container.mediaStore.directoryParents(media.deviceId)
+                AdultDirectory.contains(media.deviceId, media.parentId, titles, parents)
+            }
+            if (mediaId != currentId) return@launch
+            rawTitleOnly = adult
+            if (adult) showRawPlayerTitle()
+        }
+    }
+
+    private fun showRawPlayerTitle() {
+        playerTitleJob?.cancel()
+        val raw = playerTitleRaw ?: return
+        val display = MediaTitleUi.rawDisplay(raw)
+        playerTitleDisplay = display
+        MediaTitleUi.show(binding.playerTitle, binding.playerFile, display)
+    }
+
+    /** 顶栏片名：先显示本地解析结果，网络元数据返回后替换为交叉对比后的最优中文名；ADULT 目录只显示原始文件名。 */
     private fun renderTitle(rawTitle: String, durationMs: Long?) {
         if (playerTitleRaw != rawTitle || playerTitleDurationMs != durationMs) {
             playerTitleRaw = rawTitle
             playerTitleDurationMs = durationMs
+            playerTitleJob?.cancel()
+            playerTitleJob = null
+            if (rawTitleOnly) {
+                showRawPlayerTitle()
+                return
+            }
             val local = titleResolver.local(rawTitle)
             playerTitleDisplay = local
             MediaTitleUi.show(binding.playerTitle, binding.playerFile, local)
-            playerTitleJob?.cancel()
+            val currentId = mediaId
             playerTitleJob = lifecycleScope.launch {
                 val display = titleResolver.resolve(rawTitle, allowFetch = true, durationMs = durationMs)
-                if (playerTitleRaw == rawTitle && playerTitleDurationMs == durationMs) {
+                if (mediaId == currentId && playerTitleRaw == rawTitle && playerTitleDurationMs == durationMs) {
+                    if (rawTitleOnly) return@launch
                     playerTitleDisplay = display
                     MediaTitleUi.show(binding.playerTitle, binding.playerFile, display)
                 }
@@ -929,6 +964,7 @@ class PlayerActivity : ComponentActivity() {
         private val scope: CoroutineScope,
         private val onClick: (StoredMedia) -> Unit,
         private val coverResolver: suspend (StoredMedia) -> Pair<String, Int>?,
+        private val isRawTitleOnly: () -> Boolean,
     ) : RecyclerView.Adapter<PlaylistAdapter.Holder>() {
 
         private val items = mutableListOf<StoredMedia>()
@@ -944,7 +980,7 @@ class PlayerActivity : ComponentActivity() {
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
             val view = LayoutInflater.from(parent.context).inflate(R.layout.item_playlist_card, parent, false)
-            return Holder(posterLoader, titleResolver, scope, onClick, coverResolver, view)
+            return Holder(posterLoader, titleResolver, scope, onClick, coverResolver, isRawTitleOnly, view)
         }
 
         override fun onBindViewHolder(holder: Holder, position: Int) = holder.bind(items[position])
@@ -959,6 +995,7 @@ class PlayerActivity : ComponentActivity() {
             private val scope: CoroutineScope,
             private val onClick: (StoredMedia) -> Unit,
             private val coverResolver: suspend (StoredMedia) -> Pair<String, Int>?,
+            private val isRawTitleOnly: () -> Boolean,
             view: View,
         ) : RecyclerView.ViewHolder(view) {
             private val cover: ImageView = view.findViewById(R.id.playlist_card_cover)
@@ -971,10 +1008,15 @@ class PlayerActivity : ComponentActivity() {
             fun bind(media: StoredMedia) {
                 meta.text = MediaFormat.metaLine(media.date, media.durationMs, media.resolution)
                 itemView.setOnClickListener { onClick(media) }
-                val key = "${media.id}|${media.albumArtUrl.orEmpty()}|${media.title}"
+                val rawOnly = isRawTitleOnly()
+                val key = "${media.id}|${media.albumArtUrl.orEmpty()}|${media.title}|$rawOnly"
                 if (key == loadedKey) return
                 loadedKey = key
-                MediaTitleUi.show(title, file, titleResolver.local(media.title))
+                if (rawOnly) {
+                    MediaTitleUi.show(title, file, MediaTitleUi.rawDisplay(media.title))
+                } else {
+                    MediaTitleUi.show(title, file, titleResolver.local(media.title))
+                }
                 loadJob?.cancel()
                 cover.setImageDrawable(null)
                 loadJob = scope.launch {
@@ -983,6 +1025,7 @@ class PlayerActivity : ComponentActivity() {
                         posterLoader.loadSaved(it.first, it.second, COVER_TARGET_W, COVER_TARGET_H)
                     }
                     if (loadedKey == key && bitmap != null) cover.setImageBitmap(bitmap)
+                    if (rawOnly) return@launch
                     // 网络元数据返回后再把中文名替换为交叉对比后的最优结果。
                     val display = titleResolver.resolve(media.title, allowFetch = true, durationMs = media.durationMs)
                     if (loadedKey == key) MediaTitleUi.show(title, file, display)

@@ -46,6 +46,7 @@ class DetailActivity : ComponentActivity() {
     private var mediaId = 0L
     private var cacheKey = ""
     private var rawFileName = ""
+    private var rawTitleOnly = false
     private var durationMs: Long? = null
     private var albumArtUrl: String? = null
     private var coverMediaKey: String? = null
@@ -69,13 +70,19 @@ class DetailActivity : ComponentActivity() {
         cacheKey = intent.getStringExtra(EXTRA_CACHE_KEY).orEmpty()
         val fallbackTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         rawFileName = intent.getStringExtra(EXTRA_FILE_NAME).orEmpty()
+        rawTitleOnly = intent.getBooleanExtra(EXTRA_RAW_TITLE_ONLY, false)
         durationMs = intent.getLongExtra(EXTRA_DURATION_MS, 0L).takeIf { it > 0L }
         albumArtUrl = intent.getStringExtra(EXTRA_ALBUM_ART_URL)?.takeIf { it.isNotBlank() }
-        MediaTitleUi.bind(
-            binding.detailTitle,
-            binding.detailFile,
-            rawFileName.ifBlank { fallbackTitle },
-        )
+        val initialTitle = rawFileName.ifBlank { fallbackTitle }
+        if (rawTitleOnly) {
+            MediaTitleUi.show(binding.detailTitle, binding.detailFile, MediaTitleUi.rawDisplay(initialTitle))
+        } else {
+            MediaTitleUi.bind(
+                binding.detailTitle,
+                binding.detailFile,
+                initialTitle,
+            )
+        }
         binding.detailPlayButton.setOnClickListener {
             if (mediaId > 0L) PlayerActivity.start(this, mediaId)
         }
@@ -179,9 +186,13 @@ class DetailActivity : ComponentActivity() {
 
     private fun render(meta: MediaMetadata?, fallbackTitle: String) {
         val raw = rawFileName.ifBlank { fallbackTitle }
-        val online = meta?.takeIf { it.found }?.title?.trim()?.takeIf { it.isNotEmpty() }
-            ?: fallbackTitle.takeIf { it.isNotBlank() && it.trim() != raw }
-        MediaTitleUi.bind(binding.detailTitle, binding.detailFile, raw, online)
+        if (rawTitleOnly) {
+            MediaTitleUi.show(binding.detailTitle, binding.detailFile, MediaTitleUi.rawDisplay(raw))
+        } else {
+            val online = meta?.takeIf { it.found }?.title?.trim()?.takeIf { it.isNotEmpty() }
+                ?: fallbackTitle.takeIf { it.isNotBlank() && it.trim() != raw }
+            MediaTitleUi.bind(binding.detailTitle, binding.detailFile, raw, online)
+        }
         val metaParts = buildList {
             meta?.year?.let { add(it.toString()) }
             if (!meta?.genres.isNullOrEmpty()) add(meta.genres.joinToString(" / "))
@@ -301,6 +312,7 @@ class DetailActivity : ComponentActivity() {
         private const val EXTRA_FILE_NAME = "file_name"
         private const val EXTRA_DURATION_MS = "duration_ms"
         private const val EXTRA_ALBUM_ART_URL = "album_art_url"
+        private const val EXTRA_RAW_TITLE_ONLY = "raw_title_only"
 
         fun start(
             context: Context,
@@ -310,6 +322,7 @@ class DetailActivity : ComponentActivity() {
             fileName: String,
             durationMs: Long? = null,
             albumArtUrl: String? = null,
+            rawTitleOnly: Boolean = false,
         ) {
             context.startActivity(
                 Intent(context, DetailActivity::class.java)
@@ -318,7 +331,8 @@ class DetailActivity : ComponentActivity() {
                     .putExtra(EXTRA_TITLE, title)
                     .putExtra(EXTRA_FILE_NAME, fileName)
                     .putExtra(EXTRA_DURATION_MS, durationMs ?: 0L)
-                    .putExtra(EXTRA_ALBUM_ART_URL, albumArtUrl),
+                    .putExtra(EXTRA_ALBUM_ART_URL, albumArtUrl)
+                    .putExtra(EXTRA_RAW_TITLE_ONLY, rawTitleOnly),
             )
         }
     }

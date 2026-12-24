@@ -8,6 +8,7 @@ import com.dlna.tvplayer.TvPlayerApp
 import com.dlna.tvplayer.dlna.BrowsePager
 import com.dlna.tvplayer.dlna.DidlEntry
 import com.dlna.tvplayer.dlna.ResourceSelector
+import com.dlna.tvplayer.data.AdultDirectory
 import com.dlna.tvplayer.R
 import com.dlna.tvplayer.ui.home.MediaFormat
 import kotlinx.coroutines.CancellationException
@@ -32,6 +33,8 @@ data class LibraryRow(
     val isContainer: Boolean,
     val subtitle: String?,
     val durationMs: Long? = null,
+    /** 位于 ADULT 目录或其子目录下：名称只显示原始文件名。 */
+    val rawTitleOnly: Boolean = false,
 )
 
 data class LibraryUiState(
@@ -112,6 +115,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         browseJob = viewModelScope.launch {
             val rows = mutableListOf<LibraryRow>()
             val seenObjectIds = HashSet<String>()
+            val rawTitleOnly = trail.any { AdultDirectory.isAdultTitle(it.title) }
             try {
                 val generation = System.currentTimeMillis()
                 val pager = BrowsePager(
@@ -124,7 +128,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                         container.mediaStore.upsertDirectory(device, objectId, entries, generation)
                     }
                     entries.mapTo(seenObjectIds) { it.objectId }
-                    entries.filter(::isVisible).mapTo(rows) { it.toRow() }
+                    entries.filter(::isVisible).mapTo(rows) { it.toRow(rawTitleOnly) }
                     _uiState.value = _uiState.value.copy(rows = rows.toList())
                 }
                 // 目录已完整读完：清理服务端已移除的缓存项，避免首页继续展示旧分组与影片信息。
@@ -165,7 +169,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         return entry.resources.any { it.isHttp }
     }
 
-    private fun DidlEntry.toRow(): LibraryRow {
+    private fun DidlEntry.toRow(rawTitleOnly: Boolean): LibraryRow {
         val best = if (isContainer) null else ResourceSelector.selectBest(resources)
         val subtitle = if (isContainer) {
             childCount?.let { app.getString(R.string.library_folder_count, it) }
@@ -179,6 +183,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             isContainer = isContainer,
             subtitle = subtitle,
             durationMs = best?.durationMs,
+            rawTitleOnly = rawTitleOnly && !isContainer,
         )
     }
 

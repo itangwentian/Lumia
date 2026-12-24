@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">局域网影音</string>
+    <string name="app_name">CineNest · 影巢</string>
     <string name="home_discovering">正在查找局域网媒体库</string>
     <string name="home_discovery_timeout">未发现可用的媒体服务器</string>
     <string name="home_rescan">重新扫描</string>
