@@ -377,6 +377,63 @@ class MediaStore(private val db: SQLiteDatabase) {
         ).filter { resourceUrl == null || it.resourceUrl != resourceUrl }
     }
 
+    /**
+     * 同真实目录下全部可播放视频（包含当前影片），排序与首页同目录分组一致。
+     * 当前行来自聚合索引目录时按相同资源地址定位真实目录，并把当前行替换到对应位置；
+     * 同一资源地址只保留一条。找不到真实目录时仅返回当前影片。
+     */
+    fun sameDirectoryPlaylist(mediaId: Long): List<StoredMedia> {
+        val current = byId(mediaId) ?: return emptyList()
+        val resourceUrl = current.resourceUrl?.takeIf { it.isNotBlank() }
+        val duplicates = if (resourceUrl != null) {
+            query(
+                "device_id = ? AND is_container = 0 AND resource_url = ?",
+                arrayOf(current.deviceId.toString(), resourceUrl),
+                null,
+            )
+        } else {
+            emptyList()
+        }
+        val parentId = PlaylistDirectoryPolicy.resolveRealParentId(
+            deviceId = current.deviceId,
+            candidates = duplicates + current,
+            titles = directoryTitles(current.deviceId),
+            parents = directoryParents(current.deviceId),
+        ) ?: return listOf(current)
+        val siblings = query(
+            "device_id = ? AND parent_id = ? AND is_container = 0 " +
+                "AND resource_url IS NOT NULL AND resource_url != ''",
+            arrayOf(current.deviceId.toString(), parentId),
+            "date IS NULL, date DESC, title ASC",
+        )
+        val result = ArrayList<StoredMedia>(siblings.size + 1)
+        val seenUrls = HashSet<String>()
+        var placed = false
+        for (item in siblings) {
+            val url = item.resourceUrl
+            val sameAsCurrent = item.id == current.id || (resourceUrl != null && url == resourceUrl)
+            if (sameAsCurrent) {
+                if (!placed) {
+                    result += current
+                    placed = true
+                }
+                if (url != null) seenUrls += url
+                continue
+            }
+            if (url != null && !seenUrls.add(url)) continue
+            result += item
+        }
+        if (!placed) {
+            result += current
+            result.sortWith(
+                compareBy<StoredMedia> { it.date == null }
+                    .thenByDescending { it.date ?: "" }
+                    .thenBy { it.title },
+            )
+        }
+        return result
+    }
+
     fun videos(deviceId: Long): List<StoredMedia> = query(
         "device_id = ? AND is_container = 0",
         arrayOf(deviceId.toString()),

@@ -26,6 +26,8 @@ import androidx.core.content.ContextCompat
 import com.dlna.tvplayer.R
 import com.dlna.tvplayer.TvPlayerApp
 import com.dlna.tvplayer.cover.CoverRecord
+import com.dlna.tvplayer.data.AdultDirectory
+import com.dlna.tvplayer.data.StoredMedia
 import com.dlna.tvplayer.cover.CoverTarget
 import com.dlna.tvplayer.cover.CoverTargets
 import com.dlna.tvplayer.databinding.ActivityDetailBinding
@@ -104,6 +106,13 @@ class DetailActivity : ComponentActivity() {
     private var currentBackdropBitmap: Bitmap? = null
     private var activityStarted = false
 
+    private var directorySiblings: List<StoredMedia> = emptyList()
+    private var directoryTitlesCache: Map<String, String> = emptyMap()
+    private var directoryParentsCache: Map<String, String> = emptyMap()
+    private var metadataJob: Job? = null
+    private var savedCoverJob: Job? = null
+    private var playStateJob: Job? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityDetailBinding.inflate(layoutInflater)
@@ -138,6 +147,7 @@ class DetailActivity : ComponentActivity() {
         refreshPlayState()
         renderReviews()
         loadMetadata()
+        loadDirectorySiblings()
     }
 
     // ---------------- 按键契约 ----------------
@@ -194,11 +204,18 @@ class DetailActivity : ComponentActivity() {
                 true
             }
 
-            // 详情页只响应下键与确认，其余方向忽略。
-            KeyEvent.KEYCODE_DPAD_UP,
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_DPAD_RIGHT,
-            -> true
+            -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    val delta = if (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1
+                    switchSibling(delta)
+                }
+                true
+            }
+
+            // 详情页上键忽略。
+            KeyEvent.KEYCODE_DPAD_UP -> true
 
             else -> false
         }
@@ -333,16 +350,104 @@ class DetailActivity : ComponentActivity() {
         binding.detailRoot.requestFocus()
     }
 
+    // ---------------- 同目录影片切换 ----------------
+
+    private fun loadDirectorySiblings() {
+        val id = mediaId
+        uiScope.launch {
+            val data = withContext(Dispatchers.IO) {
+                val playlist = container.mediaStore.sameDirectoryPlaylist(id)
+                val deviceId = playlist.firstOrNull()?.deviceId ?: 0L
+                val maps = if (deviceId > 0L) {
+                    container.mediaStore.directoryMaps(deviceId)
+                } else {
+                    emptyMap<String, String>() to emptyMap()
+                }
+                Triple(playlist, maps.first, maps.second)
+            }
+            if (mediaId != id) return@launch
+            directorySiblings = data.first
+            directoryTitlesCache = data.second
+            directoryParentsCache = data.third
+        }
+    }
+
+    /**
+     * 详情首屏左右键切换同目录的上一部 / 下一部影片：在同一 Activity 内重置并加载目标影片的
+     * 元数据、背景与影评，不堆叠新的详情页；已到目录首尾时保持当前影片。
+     */
+    private fun switchSibling(delta: Int) {
+        if (screen != Screen.DETAIL) return
+        val list = directorySiblings
+        val index = list.indexOfFirst { it.id == mediaId }
+        if (index < 0) return
+        val targetIndex = index + delta
+        if (targetIndex !in list.indices) return
+        bindMedia(list[targetIndex])
+    }
+
+    private fun bindMedia(media: StoredMedia) {
+        metadataJob?.cancel()
+        metadataJob = null
+        savedCoverJob?.cancel()
+        savedCoverJob = null
+        playStateJob?.cancel()
+        playStateJob = null
+        backdropSlideJob?.cancel()
+        backdropSlideJob = null
+
+        mediaId = media.id
+        rawFileName = media.title
+        fallbackTitle = media.title
+        durationMs = media.durationMs
+        rawTitleOnly = AdultDirectory.contains(
+            media.deviceId,
+            media.parentId,
+            directoryTitlesCache,
+            directoryParentsCache,
+        )
+        request = CoverQuery.fromTitle(rawFileName.ifBlank { fallbackTitle }, durationMs)
+
+        // 清空上一部影片的所有展示与抓取状态，第二屏影评随新影片重新加载。
+        loadState = LoadState.LOADING
+        reviews = emptyList()
+        reviewsRefreshing = false
+        reviewsLoadingMore = false
+        reviewsExhausted = false
+        currentMeta = null
+        reviewSelected = 0
+        lastReviewIndex = 0
+        reviewCardsDirty = true
+        resumeAvailable = false
+        playLaunching = false
+        confirmPending = false
+        releaseLatchKey = 0
+        coverMediaKey = null
+        loadedBackdropUrl = null
+        backdropUrls = emptyList()
+        currentBackdropBitmap = null
+        binding.detailBackdrop.setImageDrawable(null)
+
+        render(null)
+        updatePlayPrompt()
+        binding.detailRoot.requestFocus()
+        loadSavedCover()
+        refreshPlayState()
+        loadMetadata()
+    }
+
     // ---------------- 元数据与影评 ----------------
 
     private fun loadMetadata(forceRefresh: Boolean = false) {
+        metadataJob?.cancel()
+        val id = mediaId
         val req = request
         if (req == null) {
             loadState = LoadState.READY
             renderReviews()
             return
         }
-        uiScope.launch {
+        metadataJob = uiScope.launch {
             if (forceRefresh) {
                 loadState = LoadState.LOADING
                 renderReviews()
@@ -352,6 +457,7 @@ class DetailActivity : ComponentActivity() {
             } else {
                 withContext(Dispatchers.IO) { container.mediaMetadata.peek(req) }
             }
+            if (mediaId != id) return@launch
             if (cached?.found == true) {
                 loadState = LoadState.READY
                 render(cached)
@@ -365,6 +471,7 @@ class DetailActivity : ComponentActivity() {
                     container.mediaMetadata.getOrFetch(req)
                 }
             }
+            if (mediaId != id) return@launch
             if (fetched != null && fetched.found) {
                 loadState = LoadState.READY
                 render(fetched)
@@ -374,6 +481,7 @@ class DetailActivity : ComponentActivity() {
                     val refreshed = withContext(Dispatchers.IO) {
                         container.mediaMetadata.refreshReviewsIfStale(req, fetched)
                     }
+                    if (mediaId != id) return@launch
                     reviewsRefreshing = false
                     if (refreshed != null) {
                         render(refreshed)
@@ -655,10 +763,12 @@ class DetailActivity : ComponentActivity() {
         val req = request ?: return
         val meta = currentMeta ?: return
         reviewsLoadingMore = true
+        val id = mediaId
         uiScope.launch {
             val updated = withContext(Dispatchers.IO) {
                 container.mediaMetadata.loadMoreReviews(req, meta)
             }
+            if (mediaId != id) return@launch
             reviewsLoadingMore = false
             if (updated == null) return@launch
             currentMeta = updated
@@ -757,11 +867,13 @@ class DetailActivity : ComponentActivity() {
 
     /** 查询续播进度：有未看完进度时播放提示改为“继续播放”；播放器返回后刷新。 */
     private fun refreshPlayState() {
+        playStateJob?.cancel()
         val id = mediaId
-        uiScope.launch {
+        playStateJob = uiScope.launch {
             val watch = withContext(Dispatchers.IO) {
                 if (id > 0L) container.watchStore.find(id) else null
             }
+            if (mediaId != id) return@launch
             resumeAvailable = watch != null &&
                 PlaybackProgress.shouldOfferResume(watch.positionMs, watch.durationMs)
             updatePlayPrompt()
@@ -771,11 +883,15 @@ class DetailActivity : ComponentActivity() {
     // ---------------- 背景与封面 ----------------
 
     private fun loadSavedCover() {
-        uiScope.launch {
-            val resolved = withContext(Dispatchers.IO) { resolveCoverTarget() } ?: return@launch
+        savedCoverJob?.cancel()
+        val id = mediaId
+        savedCoverJob = uiScope.launch {
+            val resolved = withContext(Dispatchers.IO) { resolveCoverTarget(id) } ?: return@launch
+            if (mediaId != id) return@launch
             val (mediaKey, target) = resolved
             coverMediaKey = mediaKey
             val record = withContext(Dispatchers.IO) { container.coverStore.record(mediaKey) }
+            if (mediaId != id) return@launch
             val version = record?.version ?: 0
             if (version > 0) {
                 showSavedBackdrop(mediaKey, version, record)
@@ -814,7 +930,7 @@ class DetailActivity : ComponentActivity() {
         }
     }
 
-    private fun resolveCoverTarget(): Pair<String, CoverTarget>? {
+    private fun resolveCoverTarget(mediaId: Long = this.mediaId): Pair<String, CoverTarget>? {
         val media = container.mediaStore.byId(mediaId) ?: return null
         val device = container.deviceStore.byId(media.deviceId) ?: return null
         return CoverTargets.resolve(
