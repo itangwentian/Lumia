@@ -18,7 +18,6 @@ import com.dlna.tvplayer.databinding.ActivitySubtitleSearchBinding
 import com.dlna.tvplayer.settings.AppSettings
 import com.dlna.tvplayer.subtitle.QuerySuggestion
 import com.dlna.tvplayer.subtitle.RankedSubtitle
-import com.dlna.tvplayer.ui.settings.SettingsActivity
 import kotlinx.coroutines.launch
 
 /**
@@ -65,7 +64,6 @@ class SubtitleSearchActivity : ComponentActivity() {
             matches.getOrNull(position)?.let(viewModel::download)
         }
         binding.searchConfirm.setOnClickListener { viewModel.searchNow() }
-        binding.searchSettings.setOnClickListener { SettingsActivity.start(this) }
         binding.searchQuery.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEARCH) {
                 viewModel.searchNow()
@@ -92,6 +90,7 @@ class SubtitleSearchActivity : ComponentActivity() {
             }
         }
 
+        binding.searchConfirm.post { binding.searchConfirm.requestFocus() }
         observeState()
         if (AppSettings(this).subtitlePrivacyAccepted) {
             viewModel.init(mediaId, title)
