@@ -58,9 +58,9 @@ android {
 
     buildTypes {
         debug {
-            // 内部配置，不向用户暴露；Debug 包使用短时长便于真机验证。
-            buildConfigField("long", "POSTER_SCREENSAVER_IDLE_TIMEOUT_MS", "10_000L")
-            buildConfigField("long", "POSTER_SCREENSAVER_SWITCH_INTERVAL_MS", "5_000L")
+            // 内部配置，不向用户暴露；与 Release 保持相同的屏保时长。
+            buildConfigField("long", "POSTER_SCREENSAVER_IDLE_TIMEOUT_MS", "300_000L")
+            buildConfigField("long", "POSTER_SCREENSAVER_SWITCH_INTERVAL_MS", "60_000L")
         }
         release {
             isMinifyEnabled = false
