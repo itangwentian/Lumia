@@ -101,7 +101,6 @@ class HomeAdapter(
                 item.refreshToken,
                 position,
                 item.cover,
-                item.rawTitleOnly,
             )
             is HomeListItem.ContinueRow -> (holder as ContinueHolder).bind(item.items, item.covers)
             is HomeListItem.Message -> (holder as MessageHolder).bind(item)
@@ -361,7 +360,6 @@ class HomeAdapter(
             refreshToken: Int,
             position: Int,
             cover: MediaCoverRef?,
-            rawTitleOnly: Boolean = false,
         ) {
             boundMedia = media
             meta.text = MediaFormat.metaLine(media.date, media.durationMs, media.resolution)
@@ -406,25 +404,20 @@ class HomeAdapter(
                 }
             }
 
-            // 标题：元数据仅走内存缓存，未命中先显示文件名解析名并异步读本地磁盘缓存（不联网）；
-            // ADULT 目录下只显示原始文件名，不解析也不采用网络元数据标题。
-            val titleKey = "$refreshToken|${media.title}|${media.durationMs}|$rawTitleOnly"
+            // 标题：元数据仅走内存缓存，未命中先显示文件名解析名并异步读本地磁盘缓存（不联网）。
+            val titleKey = "$refreshToken|${media.title}|${media.durationMs}"
             if (titleKey != boundTitleKey) {
                 boundTitleKey = titleKey
                 titleJob?.cancel()
                 titleJob = null
-                if (rawTitleOnly) {
-                    MediaTitleUi.show(title, file, MediaTitleUi.rawDisplay(media.title))
+                val cached = titleResolver.cached(media.title, media.durationMs, refreshToken)
+                if (cached != null) {
+                    MediaTitleUi.show(title, file, cached)
                 } else {
-                    val cached = titleResolver.cached(media.title, media.durationMs, refreshToken)
-                    if (cached != null) {
-                        MediaTitleUi.show(title, file, cached)
-                    } else {
-                        MediaTitleUi.show(title, file, titleResolver.local(media.title))
-                        titleJob = scope.launch {
-                            val display = titleResolver.resolveLocal(media.title, media.durationMs, refreshToken)
-                            if (boundTitleKey == titleKey) MediaTitleUi.show(title, file, display)
-                        }
+                    MediaTitleUi.show(title, file, titleResolver.local(media.title))
+                    titleJob = scope.launch {
+                        val display = titleResolver.resolveLocal(media.title, media.durationMs, refreshToken)
+                        if (boundTitleKey == titleKey) MediaTitleUi.show(title, file, display)
                     }
                 }
             }

@@ -27,7 +27,6 @@ import androidx.core.content.ContextCompat
 import com.dlna.tvplayer.R
 import com.dlna.tvplayer.TvPlayerApp
 import com.dlna.tvplayer.cover.CoverRecord
-import com.dlna.tvplayer.data.AdultDirectory
 import com.dlna.tvplayer.data.StoredMedia
 import com.dlna.tvplayer.cover.CoverTarget
 import com.dlna.tvplayer.cover.CoverTargets
@@ -75,7 +74,6 @@ class DetailActivity : ComponentActivity() {
         val rawFileName: String,
         val fallbackTitle: String,
         val durationMs: Long?,
-        val rawTitleOnly: Boolean,
         val media: StoredMedia?,
     )
 
@@ -88,7 +86,6 @@ class DetailActivity : ComponentActivity() {
     private var mediaId = 0L
     private var rawFileName = ""
     private var fallbackTitle = ""
-    private var rawTitleOnly = false
     private var durationMs: Long? = null
     private var request: CoverRequest? = null
 
@@ -120,8 +117,6 @@ class DetailActivity : ComponentActivity() {
     private var activityStarted = false
 
     private var directorySiblings: List<StoredMedia> = emptyList()
-    private var directoryTitlesCache: Map<String, String> = emptyMap()
-    private var directoryParentsCache: Map<String, String> = emptyMap()
     private var metadataJob: Job? = null
     private var savedCoverJob: Job? = null
     private var playStateJob: Job? = null
@@ -153,7 +148,6 @@ class DetailActivity : ComponentActivity() {
         mediaId = intent.getLongExtra(EXTRA_MEDIA_ID, 0L)
         rawFileName = intent.getStringExtra(EXTRA_FILE_NAME).orEmpty()
         fallbackTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
-        rawTitleOnly = intent.getBooleanExtra(EXTRA_RAW_TITLE_ONLY, false)
         durationMs = intent.getLongExtra(EXTRA_DURATION_MS, 0L).takeIf { it > 0L }
         request = CoverQuery.fromTitle(rawFileName.ifBlank { fallbackTitle }, durationMs)
 
@@ -427,20 +421,11 @@ class DetailActivity : ComponentActivity() {
     private fun loadDirectorySiblings() {
         val id = mediaId
         uiScope.launch {
-            val data = withContext(Dispatchers.IO) {
-                val playlist = container.mediaStore.sameDirectoryPlaylist(id)
-                val deviceId = playlist.firstOrNull()?.deviceId ?: 0L
-                val maps = if (deviceId > 0L) {
-                    container.mediaStore.directoryMaps(deviceId)
-                } else {
-                    emptyMap<String, String>() to emptyMap()
-                }
-                Triple(playlist, maps.first, maps.second)
+            val playlist = withContext(Dispatchers.IO) {
+                container.mediaStore.sameDirectoryPlaylist(id)
             }
             if (mediaId != id) return@launch
-            directorySiblings = data.first
-            directoryTitlesCache = data.second
-            directoryParentsCache = data.third
+            directorySiblings = playlist
         }
     }
 
@@ -476,7 +461,6 @@ class DetailActivity : ComponentActivity() {
     private fun bindMedia(
         media: StoredMedia,
         fallbackTitleOverride: String? = null,
-        rawTitleOnlyOverride: Boolean? = null,
     ) {
         metadataJob?.cancel()
         metadataJob = null
@@ -491,12 +475,6 @@ class DetailActivity : ComponentActivity() {
         rawFileName = media.title
         fallbackTitle = fallbackTitleOverride ?: media.title
         durationMs = media.durationMs
-        rawTitleOnly = rawTitleOnlyOverride ?: AdultDirectory.contains(
-            media.deviceId,
-            media.parentId,
-            directoryTitlesCache,
-            directoryParentsCache,
-        )
         request = CoverQuery.fromTitle(rawFileName.ifBlank { fallbackTitle }, durationMs)
 
         // 清空上一部影片的所有展示与抓取状态，第二屏影评随新影片重新加载。
@@ -568,7 +546,6 @@ class DetailActivity : ComponentActivity() {
             rawFileName = rawFileName,
             fallbackTitle = fallbackTitle,
             durationMs = durationMs,
-            rawTitleOnly = rawTitleOnly,
             media = null,
         )
         screensaverJob?.cancel()
@@ -658,7 +635,6 @@ class DetailActivity : ComponentActivity() {
             bindMedia(
                 originMedia,
                 fallbackTitleOverride = origin.fallbackTitle,
-                rawTitleOnlyOverride = origin.rawTitleOnly,
             )
         }
         resetIdleTimer()
@@ -762,11 +738,7 @@ class DetailActivity : ComponentActivity() {
         val cleaned = request?.title ?: raw
         val online = meta?.title?.trim()
         val display = MediaTitleUi.crossDisplay(raw, online).name
-        val title = if (rawTitleOnly) {
-            MediaTitleUi.rawDisplay(raw).name
-        } else {
-            display.takeIf { it.isNotBlank() && it != raw.trim() } ?: cleaned
-        }
+        val title = display.takeIf { it.isNotBlank() && it != raw.trim() } ?: cleaned
         displayTitle = title
         binding.detailTitle.text = title
         binding.detailTitle.setTextSize(
@@ -1463,7 +1435,6 @@ class DetailActivity : ComponentActivity() {
         private const val EXTRA_FILE_NAME = "file_name"
         private const val EXTRA_DURATION_MS = "duration_ms"
         private const val EXTRA_ALBUM_ART_URL = "album_art_url"
-        private const val EXTRA_RAW_TITLE_ONLY = "raw_title_only"
 
         fun start(
             context: Context,
@@ -1473,7 +1444,6 @@ class DetailActivity : ComponentActivity() {
             fileName: String,
             durationMs: Long? = null,
             albumArtUrl: String? = null,
-            rawTitleOnly: Boolean = false,
         ) {
             context.startActivity(
                 Intent(context, DetailActivity::class.java)
@@ -1482,8 +1452,7 @@ class DetailActivity : ComponentActivity() {
                     .putExtra(EXTRA_TITLE, title)
                     .putExtra(EXTRA_FILE_NAME, fileName)
                     .putExtra(EXTRA_DURATION_MS, durationMs ?: 0L)
-                    .putExtra(EXTRA_ALBUM_ART_URL, albumArtUrl)
-                    .putExtra(EXTRA_RAW_TITLE_ONLY, rawTitleOnly),
+                    .putExtra(EXTRA_ALBUM_ART_URL, albumArtUrl),
             )
         }
     }

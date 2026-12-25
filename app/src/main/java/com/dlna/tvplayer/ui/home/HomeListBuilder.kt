@@ -24,8 +24,6 @@ sealed interface HomeListItem {
         val cover: MediaCoverRef? = null,
         /** 片名解析结果（片名/年份/别名），装配时计算一次，绑定与局部刷新复用，避免每次绑定重复解析。 */
         val request: CoverRequest? = null,
-        /** 位于 ADULT 目录下：名称只显示原始文件名，忽略解析名与网络元数据标题。 */
-        val rawTitleOnly: Boolean = false,
     ) : HomeListItem {
         override val key: String get() = "poster-${media.id}"
     }
@@ -114,7 +112,6 @@ object HomeListBuilder {
                         refreshToken = metaVersion(state, request),
                         cover = state.covers[it.id],
                         request = request,
-                        rawTitleOnly = group.hidden,
                     )
                 }
             }
@@ -150,14 +147,6 @@ object HomeListBuilder {
     /** 某个影片所属目录或其任一级上级目录命中隐藏分组名。 */
     private fun isInHiddenDirectory(state: HomeUiState, media: StoredMedia): Boolean =
         isHiddenDirectoryKey(state.directoryTitles, state.directoryParents, directoryKey(media.deviceId, media.parentId))
-
-    /** 判断某个影片是否位于隐藏分组；供启动快照跳过隐藏内容的封面解析与元数据回填。 */
-    fun isInHiddenDirectory(
-        deviceId: Long,
-        parentId: String,
-        directoryTitles: Map<String, String>,
-        directoryParents: Map<String, String>,
-    ): Boolean = isHiddenDirectoryKey(directoryTitles, directoryParents, directoryKey(deviceId, parentId))
 
     private fun isHiddenDirectoryKey(
         directoryTitles: Map<String, String>,

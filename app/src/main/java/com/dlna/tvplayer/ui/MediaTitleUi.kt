@@ -29,9 +29,6 @@ object MediaTitleUi {
     /** 只用视频资料（文件名）得到的展示名。 */
     fun localDisplay(rawTitle: String): Display = crossDisplay(rawTitle, null)
 
-    /** 原样显示原始文件名：不解析中文名、不采用网络元数据标题，也不重复展示副行文件名。 */
-    fun rawDisplay(rawTitle: String): Display = Display(rawTitle.trim(), null)
-
     /**
      * 把文件名解析出的中文名与抓取到的网络片名交叉对比，取最优结果：
      * 网络片名已按片名/年份与文件名校验过，为中文时优先采用；否则使用文件名解析出的中文名；
