@@ -1,8 +1,10 @@
 package com.dlna.tvplayer.cover
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.roundToInt
 
 class ImageQualityPolicyTest {
 
@@ -55,6 +57,25 @@ class ImageQualityPolicyTest {
             (0xFF shl 24) or (v shl 16) or (v shl 8) or v
         }
         assertFalse(ImageQualityPolicy.assessCover(128, 96, gradient).acceptable)
+    }
+
+    @Test
+    fun blurredPlaceholderRejected() {
+        // 低对比度模糊图：能通过旧的平坦/低细节阈值，但整体缺少清晰边缘，应识别为模糊占位图。
+        val width = 128
+        val height = 96
+        val pixels = IntArray(width * height) { index ->
+            val x = index % width
+            val y = index / width
+            val smooth = 12.0 * kotlin.math.sin(2 * Math.PI * x / 50.0) * kotlin.math.sin(2 * Math.PI * y / 50.0)
+            val block = 4 * (((x / 20) + (y / 20)) % 2)
+            val v = (128 + smooth.roundToInt() + block).coerceIn(0, 255)
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        assertTrue(ImageQualityPolicy.isBlurPlaceholder(width, height, pixels))
+        val quality = ImageQualityPolicy.assessCover(width, height, pixels)
+        assertFalse(quality.acceptable)
+        assertEquals("blurred_placeholder", quality.reason)
     }
 
     @Test

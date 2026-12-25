@@ -6,11 +6,13 @@ import androidx.lifecycle.viewModelScope
 import com.dlna.tvplayer.AppContainer
 import com.dlna.tvplayer.R
 import com.dlna.tvplayer.TvPlayerApp
+import com.dlna.tvplayer.cover.CoverImageCodec
 import com.dlna.tvplayer.cover.CoverOutcome
 import com.dlna.tvplayer.cover.CoverSource
 import com.dlna.tvplayer.cover.CoverTarget
 import com.dlna.tvplayer.cover.CoverTargets
 import com.dlna.tvplayer.cover.isAdult
+import com.dlna.tvplayer.cover.isSceneStillCoverUrl
 import com.dlna.tvplayer.data.ContinueItem
 import com.dlna.tvplayer.data.StoredMedia
 import com.dlna.tvplayer.dlna.DeviceRepository
@@ -384,7 +386,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 when {
                     candidates.isEmpty() -> {
                         val fallback = if (action == ManualUpdateAction.COVER) {
-                            recaptureFrameCoverFallback(media)
+                            refreshCoverWithFrameFallback(media, request)
                         } else {
                             null
                         }
@@ -445,7 +447,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (chosen == null) {
             val fallback = if (action == ManualUpdateAction.COVER) {
-                recaptureFrameCoverFallback(media)
+                refreshCoverWithFrameFallback(media, request)
             } else {
                 null
             }
@@ -473,8 +475,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
         val (key, target) = resolved
         coverTargets[media.id] = resolved
-        val frameFallbackEligible = action == ManualUpdateAction.COVER && isFrameFallbackEligible(key)
-        var outcome = container.coverEngine.updateCover(target)
+        val frameFallbackEligible = action == ManualUpdateAction.COVER && isFrameFallbackEligible(key, request)
+        var outcome = container.coverEngine.updateCover(
+            target,
+            allowFrameFallback = action != ManualUpdateAction.COVER || frameFallbackEligible,
+        )
         // 尚无封面或为截帧保底封面时，在线更新失败改用不同关键帧重新截取封面。
         if (frameFallbackEligible && outcome is CoverOutcome.Failure) {
             outcome = container.coverEngine.recaptureFrameCover(target)
@@ -517,22 +522,40 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 判断该视频是否可走截帧保底：在线封面获取失败且尚无封面，或当前封面本身来自视频截帧。
+     * 判断该视频是否可走截帧保底：尚无封面、当前封面来自视频截帧、
+     * 当前封面实际是模糊占位图，或当前封面是外部元数据源的场景截图（带水印背景图）。
      */
-    private suspend fun isFrameFallbackEligible(key: String): Boolean =
+    private suspend fun isFrameFallbackEligible(key: String, request: CoverRequest?): Boolean =
         withContext(Dispatchers.IO) {
-            shouldRecaptureFrameCover(container.coverStore.record(key)?.source)
+            val record = container.coverStore.record(key) ?: return@withContext true
+            if (shouldRecaptureFrameCover(record.source)) return@withContext true
+            val bytes = container.coverStore.readValid(key)?.second ?: return@withContext true
+            if (CoverImageCodec.isBlurPlaceholder(bytes)) return@withContext true
+            record.source == CoverSource.ONLINE_METADATA &&
+                request != null &&
+                isSceneStillCoverUrl(container.mediaMetadata.peek(request)?.coverUrl)
         }
 
-    /** 手动更新封面失败后，跳过在线来源改用关键帧重新截帧；不适用时返回 null。 */
-    private suspend fun recaptureFrameCoverFallback(media: StoredMedia): Pair<String, CoverOutcome>? {
+    /**
+     * 手动更新封面（候选搜索无结果时）：先按正常在线来源尝试更新（与当前封面相同的图片会被跳过）；
+     * 当前封面属于截帧保底或场景截图时，在线没有更新到不同封面则回退到不同关键帧重新截取，
+     * 已有正式海报封面时只尝试在线更新，失败保留原封面。
+     */
+    private suspend fun refreshCoverWithFrameFallback(
+        media: StoredMedia,
+        request: CoverRequest?,
+    ): Pair<String, CoverOutcome>? {
         val resolved = coverTargets[media.id]
             ?: withContext(Dispatchers.IO) { resolveCoverTarget(media) }
             ?: return null
         val (key, target) = resolved
-        if (!isFrameFallbackEligible(key)) return null
         coverTargets[media.id] = resolved
-        return key to container.coverEngine.recaptureFrameCover(target)
+        val frameFallbackEligible = isFrameFallbackEligible(key, request)
+        var outcome = container.coverEngine.updateCover(target, allowFrameFallback = frameFallbackEligible)
+        if (frameFallbackEligible && outcome is CoverOutcome.Failure) {
+            outcome = container.coverEngine.recaptureFrameCover(target)
+        }
+        return key to outcome
     }
 
     private fun reportFrameRecaptureOutcome(

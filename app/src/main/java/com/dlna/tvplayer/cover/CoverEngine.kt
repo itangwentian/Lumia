@@ -101,9 +101,12 @@ class CoverEngine(
         }
     }
 
-    /** 用户主动「更新封面」：跳过缓存命中判断，保留旧图直到新图提交成功；可立即重试。 */
-    suspend fun updateCover(target: CoverTarget): CoverOutcome {
-        val deferred = submit(target, manual = true, priority = MANUAL_PRIORITY)
+    /**
+     * 用户主动「更新封面」：跳过缓存命中判断，保留旧图直到新图提交成功；可立即重试。
+     * [allowFrameFallback] 为 false 时只尝试在线/内嵌来源，失败不会用视频截帧替换现有封面。
+     */
+    suspend fun updateCover(target: CoverTarget, allowFrameFallback: Boolean = true): CoverOutcome {
+        val deferred = submit(target, manual = true, priority = MANUAL_PRIORITY, allowFrame = allowFrameFallback)
         return deferred.await()
     }
 
@@ -133,6 +136,7 @@ class CoverEngine(
         manual: Boolean,
         priority: Long,
         frameOnly: Boolean = false,
+        allowFrame: Boolean = true,
     ): CompletableDeferred<CoverOutcome> {
         val key = target.mediaKey
         synchronized(lock) {
@@ -145,6 +149,7 @@ class CoverEngine(
                         queue.remove(pending)
                         val promoted = PendingTask(
                             target, false, priority, pending.sequence, pending.deferred, pending.frameOnly,
+                            pending.allowFrame,
                         )
                         pendingByKey[key] = promoted
                         queue.add(promoted)
@@ -171,6 +176,7 @@ class CoverEngine(
                 priority = if (manual) MANUAL_PRIORITY else priority,
                 sequence = sequence.getAndIncrement(),
                 frameOnly = frameOnly,
+                allowFrame = allowFrame,
             )
             queue.add(task)
             pendingByKey[key] = task
@@ -253,6 +259,7 @@ class CoverEngine(
                             sequence = sequence.getAndIncrement(),
                             deferred = task.deferred,
                             frameOnly = task.frameOnly,
+                            allowFrame = task.allowFrame,
                         )
                         queue.add(again)
                         pendingByKey[key] = again
@@ -285,6 +292,7 @@ class CoverEngine(
         val key = target.mediaKey
         val manual = task.manual
         val frameOnly = task.frameOnly
+        val allowFrame = task.allowFrame
         val attempts = ArrayList<CoverAttemptLog>()
         var totalBytes = 0L
 
@@ -296,9 +304,18 @@ class CoverEngine(
             }
             val expectedVersion = previous?.first?.version ?: withContext(Dispatchers.IO) { store.version(key) }
             val hadPrevious = previous != null
-            val previousSignature = if (manual && previous != null) {
-                // 截帧封面优先使用整帧签名：主图已是竖版裁切，直接对主图算签名无法识别同一关键帧。
-                previous.first.frameSignature ?: CoverImageCodec.signatureOf(previous.second)
+            // 截帧封面优先使用整帧签名；旧版封面没有整帧签名时退回到竖版裁切签名比对。
+            val previousSignature = if (manual && previous != null &&
+                previous.first.source == CoverSource.VIDEO_FRAME
+            ) {
+                previous.first.frameSignature
+            } else {
+                null
+            }
+            val previousPortraitSignature = if (manual && previous != null &&
+                previous.first.source == CoverSource.VIDEO_FRAME && previous.first.frameSignature == null
+            ) {
+                CoverImageCodec.signatureOf(previous.second)
             } else {
                 null
             }
@@ -363,6 +380,14 @@ class CoverEngine(
                 if (processed == null) {
                     attempts += CoverAttemptLog(
                         key, source.name, clock() - stageStart, bytes.size.toLong(), false, "invalid_image",
+                    )
+                    return null
+                }
+                if (manual && previous != null && previous.first.source == source &&
+                    CoverImageCodec.isSameImage(processed.bytes, previous.second)
+                ) {
+                    attempts += CoverAttemptLog(
+                        key, source.name, clock() - stageStart, bytes.size.toLong(), false, "same_as_current",
                     )
                     return null
                 }
@@ -459,16 +484,27 @@ class CoverEngine(
                         totalBytes += bytes.size
                         val processed = CoverImageCodec.process(bytes)
                         if (processed != null) {
+                            if (manual && previous != null &&
+                                previous.first.source == CoverSource.ONLINE_SEARCH &&
+                                CoverImageCodec.isSameImage(processed.bytes, previous.second)
+                            ) {
+                                attempts += CoverAttemptLog(
+                                    key, CoverSource.ONLINE_SEARCH.name, clock() - searchStart,
+                                    bytes.size.toLong(), false, "same_as_current",
+                                )
+                            } else {
+                                attempts += CoverAttemptLog(
+                                    key, CoverSource.ONLINE_SEARCH.name, clock() - searchStart,
+                                    bytes.size.toLong(), true, null,
+                                )
+                                return commit(processed, CoverSource.ONLINE_SEARCH, null, attempts.toList())
+                            }
+                        } else {
                             attempts += CoverAttemptLog(
                                 key, CoverSource.ONLINE_SEARCH.name, clock() - searchStart,
-                                bytes.size.toLong(), true, null,
+                                bytes.size.toLong(), false, "invalid_image",
                             )
-                            return commit(processed, CoverSource.ONLINE_SEARCH, null, attempts.toList())
                         }
-                        attempts += CoverAttemptLog(
-                            key, CoverSource.ONLINE_SEARCH.name, clock() - searchStart,
-                            bytes.size.toLong(), false, "invalid_image",
-                        )
                     } else {
                         attempts += CoverAttemptLog(
                             key, CoverSource.ONLINE_SEARCH.name, clock() - searchStart,
@@ -516,16 +552,27 @@ class CoverEngine(
                     is EmbeddedResult.Found -> {
                         val processed = CoverImageCodec.process(embedded.bytes)
                         if (processed != null) {
+                            if (manual && previous != null &&
+                                previous.first.source == CoverSource.EMBEDDED &&
+                                CoverImageCodec.isSameImage(processed.bytes, previous.second)
+                            ) {
+                                attempts += CoverAttemptLog(
+                                    key, CoverSource.EMBEDDED.name, clock() - embeddedStart,
+                                    embeddedBudget.bytesRead(), false, "same_as_current",
+                                )
+                            } else {
+                                attempts += CoverAttemptLog(
+                                    key, CoverSource.EMBEDDED.name, clock() - embeddedStart,
+                                    embeddedBudget.bytesRead(), true, null,
+                                )
+                                return commit(processed, CoverSource.EMBEDDED, null, attempts.toList())
+                            }
+                        } else {
                             attempts += CoverAttemptLog(
                                 key, CoverSource.EMBEDDED.name, clock() - embeddedStart,
-                                embeddedBudget.bytesRead(), true, null,
+                                embeddedBudget.bytesRead(), false, "invalid_image",
                             )
-                            return commit(processed, CoverSource.EMBEDDED, null, attempts.toList())
                         }
-                        attempts += CoverAttemptLog(
-                            key, CoverSource.EMBEDDED.name, clock() - embeddedStart,
-                            embeddedBudget.bytesRead(), false, "invalid_image",
-                        )
                     }
 
                     EmbeddedResult.Cancelled -> {
@@ -549,6 +596,10 @@ class CoverEngine(
             }
 
             // 阶段 4：视频典型帧
+            if (!allowFrame) {
+                attempts += CoverAttemptLog(key, CoverSource.VIDEO_FRAME.name, 0, 0, false, "frame_fallback_disabled")
+                return finishFailure(startedAt, totalBytes, attempts, hadPrevious, "no_online_cover")
+            }
             if (isPlaybackActive()) return PipelineOutcome.PlaybackPaused(clock() - startedAt)
             if (cancellationCheck()) return PipelineOutcome.Superseded(clock() - startedAt)
             val frameStart = clock()
@@ -565,6 +616,7 @@ class CoverEngine(
                 previousSignature = previousSignature,
                 random = random(),
                 budget = frameBudget,
+                previousPortraitSignature = previousPortraitSignature,
             )
             totalBytes += frameBudget.bytesRead()
             return when (frames) {
@@ -678,6 +730,7 @@ class CoverEngine(
         val sequence: Long,
         val deferred: CompletableDeferred<CoverOutcome> = CompletableDeferred(),
         val frameOnly: Boolean = false,
+        val allowFrame: Boolean = true,
     )
 
     private class RunningTask(val task: PendingTask) {

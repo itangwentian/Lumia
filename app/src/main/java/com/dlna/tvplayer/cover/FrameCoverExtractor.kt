@@ -172,7 +172,8 @@ class FrameCoverExtractor(
 
     /**
      * 从视频选取最佳典型帧。仅在预算内处理最多 5 个候选，返回已缓存的最佳帧字节（JPEG 中间格式）。
-     * [previousSignature] 不为 null 表示手动更新：跳过与旧图重复的画面，全部重复返回 [FrameExtractionResult.NoDifferent]。
+     * [previousSignature]（整帧签名）或 [previousPortraitSignature]（旧版竖版封面裁切签名）不为 null 表示手动更新：
+     * 跳过与旧图重复的画面，全部重复返回 [FrameExtractionResult.NoDifferent]。
      */
     suspend fun extractBestFrame(
         resourceUrl: String,
@@ -182,6 +183,7 @@ class FrameCoverExtractor(
         previousSignature: Long?,
         random: Random,
         budget: FrameBudget,
+        previousPortraitSignature: Long? = null,
     ): FrameExtractionResult = withContext(decoderDispatcher) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
             return@withContext FrameExtractionResult.Failed("unsupported_api", budget.bytesRead())
@@ -218,7 +220,7 @@ class FrameCoverExtractor(
             var bestScore = Double.NEGATIVE_INFINITY
             val seenSignatures = ArrayList<Long>(points.size)
             var processedAnyFrame = false
-            var duplicateOfOldOnly = manual && previousSignature != null
+            var duplicateOfOldOnly = manual && (previousSignature != null || previousPortraitSignature != null)
 
             for (point in points.take(FrameSamplePolicy.MAX_CANDIDATES)) {
                 if (budget.stopReason != null) break
@@ -255,7 +257,15 @@ class FrameCoverExtractor(
                         continue
                     }
                     seenSignatures += signature
-                    if (manual && previousSignature != null && FrameSamplePolicy.isDuplicate(signature, previousSignature)) {
+                    val duplicateOfPrevious = when {
+                        !manual -> false
+                        previousSignature != null -> FrameSamplePolicy.isDuplicate(signature, previousSignature)
+                        previousPortraitSignature != null -> portraitCropSignature(frame)?.let { cropSignature ->
+                            FrameSamplePolicy.isDuplicate(cropSignature, previousPortraitSignature)
+                        } ?: false
+                        else -> false
+                    }
+                    if (duplicateOfPrevious) {
                         continue
                     }
                     duplicateOfOldOnly = false
@@ -288,7 +298,7 @@ class FrameCoverExtractor(
             if (stop == FrameBudget.STOP_CANCELLED) {
                 return@withContext FrameExtractionResult.Cancelled(budget.bytesRead())
             }
-            if (manual && previousSignature != null && duplicateOfOldOnly && processedAnyFrame) {
+            if (manual && duplicateOfOldOnly && processedAnyFrame) {
                 return@withContext FrameExtractionResult.NoDifferent(budget.bytesRead())
             }
             val reason = when (stop) {
@@ -387,6 +397,40 @@ class FrameCoverExtractor(
         return (dstWidth and 1.inv()) to (dstHeight and 1.inv())
     }
 
+    /** 旧版截帧封面未保存整帧签名时，用相同的竖版中心裁切计算候选帧签名以识别同一帧。 */
+    private fun portraitCropSignature(frame: Bitmap): Long? {
+        val width = frame.width
+        val height = frame.height
+        if (width <= 0 || height <= 0) return null
+        val targetAspect = FrameSamplePolicy.PORTRAIT_WIDTH.toDouble() / FrameSamplePolicy.PORTRAIT_HEIGHT
+        val cropWidth: Int
+        val cropHeight: Int
+        if (width.toDouble() / height > targetAspect) {
+            cropHeight = height
+            cropWidth = (height * targetAspect).roundToInt().coerceIn(1, width)
+        } else {
+            cropWidth = width
+            cropHeight = (width / targetAspect).roundToInt().coerceIn(1, height)
+        }
+        val x = ((width - cropWidth) / 2).coerceAtLeast(0)
+        val y = ((height - cropHeight) / 2).coerceAtLeast(0)
+        val cropped = runCatching { Bitmap.createBitmap(frame, x, y, cropWidth, cropHeight) }.getOrNull() ?: return null
+        val scaled = runCatching {
+            if (cropped.width == PORTRAIT_SIG_WIDTH && cropped.height == PORTRAIT_SIG_HEIGHT) {
+                cropped
+            } else {
+                Bitmap.createScaledBitmap(cropped, PORTRAIT_SIG_WIDTH, PORTRAIT_SIG_HEIGHT, true)
+            }
+        }.getOrNull()
+        try {
+            val bitmap = scaled ?: return null
+            return FrameSamplePolicy.signature(bitmap.width, bitmap.height, CoverImageCodec.pixelsOf(bitmap))
+        } finally {
+            if (scaled != null && scaled !== cropped && scaled !== frame) runCatching { scaled.recycle() }
+            if (cropped !== frame) runCatching { cropped.recycle() }
+        }
+    }
+
     private fun downscaleForAnalysis(frame: Bitmap): Bitmap {
         val longEdge = maxOf(frame.width, frame.height)
         if (longEdge <= ANALYSIS_MAX_EDGE) return frame
@@ -413,6 +457,8 @@ class FrameCoverExtractor(
         private const val ANALYSIS_MAX_EDGE = 192
         /** 取帧长边：需同时裁出 427×640 的竖版封面，640 长边在横版视频中只能裁出 240×360，放大后偏模糊。 */
         private const val MAX_FRAME_LONG_EDGE = 1280
+        private const val PORTRAIT_SIG_WIDTH = 96
+        private const val PORTRAIT_SIG_HEIGHT = 144
         private const val VIDEO_USER_AGENT = "DLNATvPlayer/CoverAgent"
     }
 }

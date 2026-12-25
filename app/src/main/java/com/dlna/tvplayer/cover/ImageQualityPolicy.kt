@@ -39,6 +39,9 @@ object ImageQualityPolicy {
     const val MIN_PIXELS = 64 * 64
     const val PLACEHOLDER_EDGE_LIMIT = 1.2
     const val PLACEHOLDER_STD_LIMIT = 5.0
+    /** 模糊占位图（CDN 返回的低清模糊图）：整体对比度很低且几乎没有清晰边缘。 */
+    const val BLUR_PLACEHOLDER_STD_LIMIT = 12.0
+    const val BLUR_PLACEHOLDER_EDGE_LIMIT = 2.0
     const val FRAME_STD_LIMIT = 8.0
     const val FRAME_EDGE_LIMIT = 2.0
     const val FRAME_ACCEPT_THRESHOLD = 0.05
@@ -56,9 +59,19 @@ object ImageQualityPolicy {
         val stats = ImageStats.of(width, height, pixels, cropLetterbox = false)
         if (stats.stdLuma < PLACEHOLDER_STD_LIMIT) return CoverQuality(false, width, height, "flat_image")
         if (stats.edgeEnergy < PLACEHOLDER_EDGE_LIMIT) return CoverQuality(false, width, height, "low_detail_placeholder")
+        if (isBlurPlaceholder(stats)) return CoverQuality(false, width, height, "blurred_placeholder")
         if (stats.occupiedBins <= 2) return CoverQuality(false, width, height, "single_color")
         return CoverQuality(true, width, height)
     }
+
+    /** 是否为低对比度且缺少清晰边缘的模糊占位图（例如在线图床返回的模糊预览图）。 */
+    fun isBlurPlaceholder(width: Int, height: Int, pixels: IntArray): Boolean {
+        if (pixels.size < width * height || width <= 0 || height <= 0) return false
+        return isBlurPlaceholder(ImageStats.of(width, height, pixels, cropLetterbox = false))
+    }
+
+    private fun isBlurPlaceholder(stats: ImageStats): Boolean =
+        stats.stdLuma < BLUR_PLACEHOLDER_STD_LIMIT && stats.edgeEnergy < BLUR_PLACEHOLDER_EDGE_LIMIT
 
     fun assessFrame(width: Int, height: Int, pixels: IntArray): FrameScore {
         if (pixels.size < width * height) {

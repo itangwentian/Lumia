@@ -102,6 +102,12 @@ data class CoverAttemptLog(
     val reason: String?,
 )
 
+/** 外部元数据源返回的场景背景图（带水印的视频截图）URL，区别于正式海报。 */
+internal fun isSceneStillCoverUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    return url.contains("theporndb.net", ignoreCase = true) || url.contains("/background/", ignoreCase = true)
+}
+
 /** 封面成功（保存或已存在）后通知影片缓存键，使该影片的连续未命中计数归零。 */
 internal fun notifyCoverMatched(target: CoverTarget, onMatched: (String) -> Unit) {
     target.titleKey?.let(onMatched)

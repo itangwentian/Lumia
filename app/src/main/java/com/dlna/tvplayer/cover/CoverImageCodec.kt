@@ -183,6 +183,24 @@ object CoverImageCodec {
         }
     }
 
+    /** 判断已保存封面是否为模糊/低细节占位图；无法解码的图片同样视为不可用。 */
+    fun isBlurPlaceholder(bytes: ByteArray): Boolean {
+        val bitmap = decodeAnalysis(bytes) ?: return true
+        return try {
+            ImageQualityPolicy.isBlurPlaceholder(bitmap.width, bitmap.height, pixelsOf(bitmap))
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /** 判断两张封面图片是否实质相同（字节一致或平均哈希近似），用于手动更新时跳过未变化的封面。 */
+    fun isSameImage(first: ByteArray, second: ByteArray): Boolean {
+        if (first.contentEquals(second)) return true
+        val firstSignature = signatureOf(first) ?: return false
+        val secondSignature = signatureOf(second) ?: return false
+        return FrameSamplePolicy.isDuplicate(firstSignature, secondSignature)
+    }
+
     /** 计算已保存图片（如旧封面）的平均哈希签名，用于手动更新时避免重复画面。 */
     fun signatureOf(bytes: ByteArray): Long? {
         val bitmap = decodeAnalysis(bytes) ?: return null
