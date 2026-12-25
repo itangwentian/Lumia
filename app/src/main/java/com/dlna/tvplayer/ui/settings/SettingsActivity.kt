@@ -40,6 +40,7 @@ class SettingsActivity : ComponentActivity() {
         val settings = AppSettings(this)
         buildMiniPlayerOptions(settings)
         buildDetailPageOptions(settings)
+        buildPosterScreensaverOptions(settings)
         buildColorDefaultOptions(settings)
 
         lifecycleScope.launch {
@@ -148,6 +149,48 @@ class SettingsActivity : ComponentActivity() {
                             Toast.makeText(
                                 this@SettingsActivity,
                                 R.string.settings_detail_page_saved,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            render()
+                        }
+                    }
+                    container.addView(view)
+                }
+        }
+        render()
+    }
+
+    /** 海报屏保开关，选择后立即持久化；开启后影视详情页首屏无操作 5 分钟进入屏保。 */
+    private fun buildPosterScreensaverOptions(settings: AppSettings) {
+        val container = binding.settingsPosterScreensaverOptions
+        fun render() {
+            container.removeAllViews()
+            val selected = settings.posterScreensaverEnabled
+            listOf(true to R.string.settings_poster_screensaver_on, false to R.string.settings_poster_screensaver_off)
+                .forEach { (enabled, labelRes) ->
+                    val isSelected = enabled == selected
+                    val view = android.widget.TextView(this).apply {
+                        text = (if (isSelected) "● " else "") + getString(labelRes)
+                        textSize = 14f
+                        setTextColor(
+                            androidx.core.content.ContextCompat.getColor(
+                                this@SettingsActivity,
+                                if (isSelected) R.color.focus_stroke else R.color.text_primary,
+                            ),
+                        )
+                        setBackgroundResource(R.drawable.top_bar_button_bg)
+                        isFocusable = true
+                        isClickable = true
+                        setPadding(20, 14, 20, 14)
+                        layoutParams = android.widget.LinearLayout.LayoutParams(
+                            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginEnd = 12 }
+                        setOnClickListener {
+                            settings.posterScreensaverEnabled = enabled
+                            Toast.makeText(
+                                this@SettingsActivity,
+                                R.string.settings_poster_screensaver_saved,
                                 Toast.LENGTH_SHORT,
                             ).show()
                             render()

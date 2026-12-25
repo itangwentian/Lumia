@@ -36,11 +36,17 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(KEY_DETAIL_PAGE_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_DETAIL_PAGE_ENABLED, value).apply()
 
+    /** 影视详情页首屏长时间无操作时是否进入海报屏保；默认开启。 */
+    var posterScreensaverEnabled: Boolean
+        get() = prefs.getBoolean(KEY_POSTER_SCREENSAVER_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_POSTER_SCREENSAVER_ENABLED, value).apply()
+
     private companion object {
         const val KEY_API_KEY = "opensubtitles_api_key"
         const val KEY_PRIVACY = "subtitle_privacy_accepted"
         const val KEY_COLOR_DEFAULT = "color_output_default"
         const val KEY_MINI_PLAYER_ENABLED = "mini_player_enabled"
         const val KEY_DETAIL_PAGE_ENABLED = "detail_page_enabled"
+        const val KEY_POSTER_SCREENSAVER_ENABLED = "poster_screensaver_enabled"
     }
 }
