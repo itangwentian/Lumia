@@ -14,6 +14,7 @@ import android.text.SpannableStringBuilder
 import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -39,6 +40,8 @@ import com.dlna.tvplayer.ui.MediaTitleUi
 import com.dlna.tvplayer.ui.MiniPlayerHost
 import com.dlna.tvplayer.ui.home.CoverQuery
 import com.dlna.tvplayer.ui.home.CoverRequest
+import com.dlna.tvplayer.ui.home.HomeListBuilder
+import com.dlna.tvplayer.ui.home.HomeUiState
 import com.dlna.tvplayer.ui.home.PosterLoader
 import com.dlna.tvplayer.ui.player.PlayerActivity
 import kotlinx.coroutines.CoroutineScope
@@ -65,6 +68,16 @@ class DetailActivity : ComponentActivity() {
     private enum class Screen { DETAIL, REVIEWS }
 
     private enum class LoadState { LOADING, READY, FAILED }
+
+    /** 进入屏保前用户最初打开的影片信息，用于返回键恢复。 */
+    private data class OriginSnapshot(
+        val mediaId: Long,
+        val rawFileName: String,
+        val fallbackTitle: String,
+        val durationMs: Long?,
+        val rawTitleOnly: Boolean,
+        val media: StoredMedia?,
+    )
 
     private lateinit var binding: ActivityDetailBinding
     private lateinit var miniPlayerHost: MiniPlayerHost
@@ -113,6 +126,14 @@ class DetailActivity : ComponentActivity() {
     private var savedCoverJob: Job? = null
     private var playStateJob: Job? = null
 
+    private var screensaverActive = false
+    private var screensaverJob: Job? = null
+    private var idleJob: Job? = null
+    private val screensaverPicker = PosterScreensaverPolicy.Picker()
+    private var screensaverGroup: List<StoredMedia> = emptyList()
+    private var originSnapshot: OriginSnapshot? = null
+    private var activityResumed = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityDetailBinding.inflate(layoutInflater)
@@ -159,6 +180,11 @@ class DetailActivity : ComponentActivity() {
             return super.dispatchKeyEvent(event)
         }
 
+        if (screensaverActive) {
+            return handleScreensaverKey(event) || super.dispatchKeyEvent(event)
+        }
+        noteUserInteraction()
+
         // 切屏那一次按住的键：只拦长按产生的重复事件，松开后再导航；
         // 新的一次点按（repeatCount=0）视为已松开，避免抬起事件丢失后卡住一次按键。
         if (releaseLatchKey != 0 && code == releaseLatchKey) {
@@ -179,6 +205,48 @@ class DetailActivity : ComponentActivity() {
             Screen.REVIEWS -> handleReviewsKey(event)
         }
         return handled || super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (screensaverActive) {
+                exitScreensaver(restoreOrigin = false)
+            } else {
+                noteUserInteraction()
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    /** 屏保状态下的按键：确认播放当前随机影片，下键看影评，返回恢复最初影片；其余按键先退出屏保再走常规逻辑。 */
+    private fun handleScreensaverKey(event: KeyEvent): Boolean {
+        val code = event.keyCode
+        if (isBackKey(code)) {
+            if (event.action == KeyEvent.ACTION_UP) exitScreensaver(restoreOrigin = true)
+            return true
+        }
+        if (isConfirmKey(code)) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.repeatCount == 0) confirmPending = true
+            } else if (confirmPending) {
+                confirmPending = false
+                exitScreensaver(restoreOrigin = false)
+                playCurrent()
+            }
+            return true
+        }
+        if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                exitScreensaver(restoreOrigin = false)
+                showReviewScreen()
+            }
+            return true
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            exitScreensaver(restoreOrigin = false)
+            return handleDetailKey(event)
+        }
+        return true
     }
 
     private fun handleDetailKey(event: KeyEvent): Boolean {
@@ -294,6 +362,7 @@ class DetailActivity : ComponentActivity() {
 
     private fun showReviewScreen() {
         if (screen != Screen.DETAIL) return
+        cancelIdleTimer()
         confirmPending = false
         screen = Screen.REVIEWS
         releaseLatchKey = KeyEvent.KEYCODE_DPAD_DOWN
@@ -348,6 +417,7 @@ class DetailActivity : ComponentActivity() {
             }
             .start()
         binding.detailRoot.requestFocus()
+        resetIdleTimer()
     }
 
     // ---------------- 同目录影片切换 ----------------
@@ -386,7 +456,11 @@ class DetailActivity : ComponentActivity() {
         bindMedia(list[targetIndex])
     }
 
-    private fun bindMedia(media: StoredMedia) {
+    private fun bindMedia(
+        media: StoredMedia,
+        fallbackTitleOverride: String? = null,
+        rawTitleOnlyOverride: Boolean? = null,
+    ) {
         metadataJob?.cancel()
         metadataJob = null
         savedCoverJob?.cancel()
@@ -398,9 +472,9 @@ class DetailActivity : ComponentActivity() {
 
         mediaId = media.id
         rawFileName = media.title
-        fallbackTitle = media.title
+        fallbackTitle = fallbackTitleOverride ?: media.title
         durationMs = media.durationMs
-        rawTitleOnly = AdultDirectory.contains(
+        rawTitleOnly = rawTitleOnlyOverride ?: AdultDirectory.contains(
             media.deviceId,
             media.parentId,
             directoryTitlesCache,
@@ -434,6 +508,115 @@ class DetailActivity : ComponentActivity() {
         loadSavedCover()
         refreshPlayState()
         loadMetadata()
+    }
+
+    // ---------------- 海报屏保 ----------------
+
+    /** 任意主动操作：取消待进入的屏保并重新开始 5 分钟无操作计时。 */
+    private fun noteUserInteraction() {
+        if (screensaverActive) return
+        screensaverJob?.cancel()
+        screensaverJob = null
+        originSnapshot = null
+        resetIdleTimer()
+    }
+
+    private fun resetIdleTimer() {
+        idleJob?.cancel()
+        idleJob = null
+        if (screensaverActive || screen != Screen.DETAIL || !activityResumed) return
+        if (!container.settings.posterScreensaverEnabled) return
+        idleJob = uiScope.launch {
+            delay(PosterScreensaverPolicy.IDLE_TIMEOUT_MS)
+            idleJob = null
+            if (!screensaverActive && screen == Screen.DETAIL && activityResumed &&
+                container.settings.posterScreensaverEnabled
+            ) {
+                enterScreensaver()
+            }
+        }
+    }
+
+    private fun cancelIdleTimer() {
+        idleJob?.cancel()
+        idleJob = null
+    }
+
+    private fun enterScreensaver() {
+        if (screensaverActive || screen != Screen.DETAIL || !activityResumed) return
+        cancelIdleTimer()
+        val originId = mediaId
+        val snapshot = OriginSnapshot(
+            mediaId = originId,
+            rawFileName = rawFileName,
+            fallbackTitle = fallbackTitle,
+            durationMs = durationMs,
+            rawTitleOnly = rawTitleOnly,
+            media = null,
+        )
+        screensaverJob?.cancel()
+        screensaverJob = uiScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val origin = container.mediaStore.byId(originId) ?: return@withContext null
+                origin to groupVideosOf(origin)
+            }
+            if (loaded == null) {
+                resetIdleTimer()
+                return@launch
+            }
+            if (screen != Screen.DETAIL || !activityResumed || screensaverActive) return@launch
+            originSnapshot = snapshot.copy(media = loaded.first)
+            screensaverActive = true
+            confirmPending = false
+            screensaverPicker.reset(listOf(originId))
+            screensaverGroup = loaded.second
+            switchScreensaverMedia()
+            while (isActive && screensaverActive) {
+                delay(PosterScreensaverPolicy.SWITCH_INTERVAL_MS)
+                if (!screensaverActive || screen != Screen.DETAIL || !activityResumed) break
+                switchScreensaverMedia()
+            }
+        }
+    }
+
+    private fun switchScreensaverMedia() {
+        if (!screensaverActive || screen != Screen.DETAIL) return
+        val next = screensaverPicker.next(screensaverGroup, mediaId) ?: return
+        bindMedia(next)
+    }
+
+    private fun exitScreensaver(restoreOrigin: Boolean) {
+        if (!screensaverActive) return
+        screensaverActive = false
+        screensaverJob?.cancel()
+        screensaverJob = null
+        cancelIdleTimer()
+        confirmPending = false
+        val origin = originSnapshot
+        originSnapshot = null
+        val originMedia = origin?.media
+        if (restoreOrigin && origin != null && originMedia != null) {
+            bindMedia(
+                originMedia,
+                fallbackTitleOverride = origin.fallbackTitle,
+                rawTitleOnlyOverride = origin.rawTitleOnly,
+            )
+        }
+        resetIdleTimer()
+    }
+
+    /** 与首页分组一致：按目录分组并合并小分组，取当前影片所在分组；找不到时退回同目录播放列表。 */
+    private fun groupVideosOf(media: StoredMedia): List<StoredMedia> {
+        val (titles, parents) = container.mediaStore.directoryMaps(media.deviceId)
+        val groups = HomeListBuilder.directoryGroups(
+            HomeUiState(
+                allVideos = container.mediaStore.videos(media.deviceId),
+                directoryTitles = titles,
+                directoryParents = parents,
+            ),
+        )
+        return groups.firstOrNull { group -> group.videos.any { it.id == media.id } }?.videos
+            ?: container.mediaStore.sameDirectoryPlaylist(media.id)
     }
 
     // ---------------- 元数据与影评 ----------------
@@ -1012,20 +1195,41 @@ class DetailActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         playLaunching = false
         miniPlayerHost.onResume()
         binding.detailRoot.requestFocus()
         refreshPlayState()
+        if (screensaverActive) resumeScreensaverLoop() else resetIdleTimer()
+    }
+
+    private fun resumeScreensaverLoop() {
+        screensaverJob?.cancel()
+        screensaverJob = uiScope.launch {
+            while (isActive && screensaverActive) {
+                delay(PosterScreensaverPolicy.SWITCH_INTERVAL_MS)
+                if (!screensaverActive || screen != Screen.DETAIL || !activityResumed) break
+                switchScreensaverMedia()
+            }
+        }
     }
 
     override fun onPause() {
+        activityResumed = false
         confirmPending = false
+        cancelIdleTimer()
+        screensaverJob?.cancel()
+        screensaverJob = null
+        if (!screensaverActive) originSnapshot = null
         super.onPause()
         miniPlayerHost.onPause()
     }
 
     override fun onStop() {
         activityStarted = false
+        cancelIdleTimer()
+        screensaverJob?.cancel()
+        screensaverJob = null
         backdropSlideJob?.cancel()
         backdropSlideJob = null
         super.onStop()

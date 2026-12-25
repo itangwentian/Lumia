@@ -118,6 +118,11 @@
     <string name="settings_detail_page_off">关闭</string>
     <string name="settings_detail_page_hint">开启后，抓取到封面、简介等信息的影视点击先进入影视介绍页；关闭后点击直接播放。</string>
     <string name="settings_detail_page_saved">影视介绍页设置已更新</string>
+    <string name="settings_poster_screensaver">开启海报屏保</string>
+    <string name="settings_poster_screensaver_on">开启</string>
+    <string name="settings_poster_screensaver_off">关闭</string>
+    <string name="settings_poster_screensaver_hint">开启后，停留在影视详情页首屏超过 5 分钟无操作会进入海报屏保，同分组下每 1 分钟随机切换一部影视；按任意键退出。</string>
+    <string name="settings_poster_screensaver_saved">海报屏保设置已更新</string>
     <string name="settings_tmdb_attribution">本应用使用 TMDB API 与 TMDB 提供的影视资料及图片，但未经 TMDB 认可或认证。\nThis product uses the TMDB API but is not endorsed or certified by TMDB.</string>
     <string name="settings_tmdb_logo_desc">TMDB Logo</string>
     <string name="player_color_entry">画面</string>
