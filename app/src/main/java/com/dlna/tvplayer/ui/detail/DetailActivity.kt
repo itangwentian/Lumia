@@ -129,6 +129,8 @@ class DetailActivity : ComponentActivity() {
     private var screensaverActive = false
     private var screensaverJob: Job? = null
     private var idleJob: Job? = null
+    private var detailSwitchJob: Job? = null
+    private var detailSwitchInProgress = false
     private val screensaverPicker = PosterScreensaverPolicy.Picker()
     private var screensaverGroup: List<StoredMedia> = emptyList()
     private var originSnapshot: OriginSnapshot? = null
@@ -447,13 +449,28 @@ class DetailActivity : ComponentActivity() {
      * 元数据、背景与影评，不堆叠新的详情页；已到目录首尾时保持当前影片。
      */
     private fun switchSibling(delta: Int) {
-        if (screen != Screen.DETAIL) return
+        if (screen != Screen.DETAIL || screensaverActive || detailSwitchInProgress) return
         val list = directorySiblings
         val index = list.indexOfFirst { it.id == mediaId }
         if (index < 0) return
         val targetIndex = index + delta
         if (targetIndex !in list.indices) return
-        bindMedia(list[targetIndex])
+        val target = list[targetIndex]
+        detailSwitchInProgress = true
+        detailSwitchJob = uiScope.launch {
+            var bound = false
+            try {
+                fadeOutDetailContent()
+                delay(SWITCH_FADE_OUT_MS)
+                if (screen != Screen.DETAIL || screensaverActive) return@launch
+                bindMedia(target)
+                bound = true
+                fadeInDetailContent()
+            } finally {
+                detailSwitchInProgress = false
+                if (!bound && screen == Screen.DETAIL && !screensaverActive) resetDetailAlpha()
+            }
+        }
     }
 
     private fun bindMedia(
@@ -579,10 +596,51 @@ class DetailActivity : ComponentActivity() {
         }
     }
 
-    private fun switchScreensaverMedia() {
+    private suspend fun switchScreensaverMedia() {
         if (!screensaverActive || screen != Screen.DETAIL) return
         val next = screensaverPicker.next(screensaverGroup, mediaId) ?: return
+        fadeOutDetailContent()
+        delay(SWITCH_FADE_OUT_MS)
+        if (!screensaverActive || screen != Screen.DETAIL) {
+            resetDetailAlpha()
+            return
+        }
         bindMedia(next)
+        fadeInDetailContent()
+    }
+
+    private fun fadeOutDetailContent() {
+        binding.detailScreen.animate().cancel()
+        binding.detailBackdrop.animate().cancel()
+        binding.detailScreen.animate()
+            .alpha(0f)
+            .setDuration(SWITCH_FADE_OUT_MS)
+            .start()
+        binding.detailBackdrop.animate()
+            .alpha(0f)
+            .setDuration(SWITCH_FADE_OUT_MS)
+            .start()
+    }
+
+    private fun fadeInDetailContent() {
+        binding.detailScreen.alpha = 0f
+        binding.detailBackdrop.alpha = 0f
+        binding.detailScreen.animate()
+            .alpha(1f)
+            .setDuration(SWITCH_FADE_IN_MS)
+            .start()
+        binding.detailBackdrop.animate()
+            .alpha(1f)
+            .setDuration(SWITCH_FADE_IN_MS)
+            .start()
+    }
+
+    /** 切换被打断时恢复详情内容与背景的不透明度，避免停在淡出中间态。 */
+    private fun resetDetailAlpha() {
+        binding.detailScreen.animate().cancel()
+        binding.detailBackdrop.animate().cancel()
+        binding.detailScreen.alpha = 1f
+        binding.detailBackdrop.alpha = 1f
     }
 
     private fun exitScreensaver(restoreOrigin: Boolean) {
@@ -592,6 +650,7 @@ class DetailActivity : ComponentActivity() {
         screensaverJob = null
         cancelIdleTimer()
         confirmPending = false
+        resetDetailAlpha()
         val origin = originSnapshot
         originSnapshot = null
         val originMedia = origin?.media
@@ -1220,7 +1279,10 @@ class DetailActivity : ComponentActivity() {
         cancelIdleTimer()
         screensaverJob?.cancel()
         screensaverJob = null
-        if (!screensaverActive) originSnapshot = null
+        detailSwitchJob?.cancel()
+        detailSwitchJob = null
+        if (screensaverActive) resetDetailAlpha() else originSnapshot = null
+        detailSwitchInProgress = false
         super.onPause()
         miniPlayerHost.onPause()
     }
@@ -1230,6 +1292,9 @@ class DetailActivity : ComponentActivity() {
         cancelIdleTimer()
         screensaverJob?.cancel()
         screensaverJob = null
+        detailSwitchJob?.cancel()
+        detailSwitchJob = null
+        if (screensaverActive) resetDetailAlpha()
         backdropSlideJob?.cancel()
         backdropSlideJob = null
         super.onStop()
@@ -1380,6 +1445,8 @@ class DetailActivity : ComponentActivity() {
         private const val BACKDROP_TARGET_H = 1080
         private const val BACKDROP_INTERVAL_MS = 6_000L
         private const val BACKDROP_FADE_MS = 600
+        private const val SWITCH_FADE_OUT_MS = 260L
+        private const val SWITCH_FADE_IN_MS = 420L
         private const val COVER_VISIBLE_PRIORITY = 1_000_000L
         private const val SCREEN_TRANSITION_MS = 220L
         private const val MIN_REVIEW_CARD_HEIGHT = 220
