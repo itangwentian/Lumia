@@ -760,11 +760,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             if (!seen.add(media.id)) return
             val device = devicesById[media.deviceId] ?: return
             val (deviceTitles, deviceParents) = dirsFor(media.deviceId)
-            if (!includeHidden &&
-                HomeListBuilder.isInHiddenDirectory(media.deviceId, media.parentId, deviceTitles, deviceParents)
-            ) {
-                return
-            }
             val identity = CoverTargets.identityOf(
                 media,
                 device.udn,
@@ -798,20 +793,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 autoEligible = index < MAX_AUTO_QUEUE_PER_REFRESH,
             )
         }
-        val visibleDisplayed = if (includeHidden) {
-            displayed
-        } else {
-            displayed.filterNot {
-                HomeListBuilder.isInHiddenDirectory(it.deviceId, it.parentId, titles, parents)
-            }
-        }
         LibrarySnapshot(
             selectedUdn = selectedUdn,
             includeHidden = includeHidden,
             continueWatching = continueItems,
             // 首页列表装配只需最终展示的影片，避免后续再次过滤上千条重复/虚拟目录副本。
             allVideos = displayed,
-            displayedVideos = visibleDisplayed,
+            // 隐藏分组与常规影视共用同一套封面与元数据抓取、持久化、加载流程。
+            displayedVideos = displayed,
             directoryTitles = titles,
             directoryParents = parents,
             covers = covers,

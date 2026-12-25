@@ -38,12 +38,6 @@ class LibraryAdapter(
             holder.binding.libraryRowTitle.text = row.title
             holder.binding.libraryRowFile.text = ""
             holder.binding.libraryRowFile.visibility = View.GONE
-        } else if (row.rawTitleOnly) {
-            MediaTitleUi.show(
-                holder.binding.libraryRowTitle,
-                holder.binding.libraryRowFile,
-                MediaTitleUi.rawDisplay(row.title),
-            )
         } else {
             MediaTitleUi.show(
                 holder.binding.libraryRowTitle,
