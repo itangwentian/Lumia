@@ -1,5 +1,6 @@
 package com.dlna.tvplayer.ui.detail
 
+import com.dlna.tvplayer.BuildConfig
 import com.dlna.tvplayer.data.StoredMedia
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -12,8 +13,15 @@ class PosterScreensaverPolicyTest {
 
     @Test
     fun `无操作与切换间隔符合预期`() {
-        assertEquals(300_000L, PosterScreensaverPolicy.IDLE_TIMEOUT_MS)
-        assertEquals(60_000L, PosterScreensaverPolicy.SWITCH_INTERVAL_MS)
+        assertEquals(
+            BuildConfig.POSTER_SCREENSAVER_IDLE_TIMEOUT_MS,
+            PosterScreensaverPolicy.IDLE_TIMEOUT_MS,
+        )
+        assertEquals(
+            BuildConfig.POSTER_SCREENSAVER_SWITCH_INTERVAL_MS,
+            PosterScreensaverPolicy.SWITCH_INTERVAL_MS,
+        )
+        assertTrue(PosterScreensaverPolicy.IDLE_TIMEOUT_MS > PosterScreensaverPolicy.SWITCH_INTERVAL_MS)
     }
 
     @Test

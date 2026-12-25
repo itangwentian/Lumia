@@ -1,5 +1,6 @@
 package com.dlna.tvplayer.ui.detail
 
+import com.dlna.tvplayer.BuildConfig
 import com.dlna.tvplayer.data.StoredMedia
 import java.util.Random
 
@@ -9,11 +10,11 @@ import java.util.Random
  */
 object PosterScreensaverPolicy {
 
-    /** 详情页首屏无操作进入屏保的等待时长。 */
-    const val IDLE_TIMEOUT_MS = 5 * 60 * 1000L
+    /** 详情页首屏无操作进入屏保的等待时长，按构建类型由 BuildConfig 注入。 */
+    val IDLE_TIMEOUT_MS: Long = BuildConfig.POSTER_SCREENSAVER_IDLE_TIMEOUT_MS
 
-    /** 屏保状态下随机切换影视的间隔。 */
-    const val SWITCH_INTERVAL_MS = 60 * 1000L
+    /** 屏保状态下随机切换影视的间隔，按构建类型由 BuildConfig 注入。 */
+    val SWITCH_INTERVAL_MS: Long = BuildConfig.POSTER_SCREENSAVER_SWITCH_INTERVAL_MS
 
     class Picker(private val random: Random = Random()) {
 
