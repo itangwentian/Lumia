@@ -48,7 +48,6 @@ class HomeAdapter(
 
     private val posterPositionsById = HashMap<Long, MutableList<Int>>()
     private val posterPositionsByCacheKey = HashMap<String, MutableList<Int>>()
-    private var metaIndexComplete = true
     private var continueRowIndex = -1
 
     private var diffJob: Job? = null
@@ -99,6 +98,7 @@ class HomeAdapter(
             is HomeListItem.Poster -> (holder as PosterHolder).bind(
                 item.media,
                 item.refreshToken,
+                item.request?.adult == true,
                 position,
                 item.cover,
             )
@@ -237,7 +237,6 @@ class HomeAdapter(
 
     private fun applyMetaPatch(updates: Map<String, Int>) {
         if (updates.isEmpty()) return
-        ensureMetaIndex()
         val changed = ArrayList<Int>()
         updates.forEach { (cacheKey, version) ->
             posterPositionsByCacheKey[cacheKey]?.forEach { pos ->
@@ -254,16 +253,13 @@ class HomeAdapter(
     private fun rebuildIndexes() {
         posterPositionsById.clear()
         posterPositionsByCacheKey.clear()
-        metaIndexComplete = true
         continueRowIndex = -1
         items.forEachIndexed { index, item ->
             when (item) {
                 is HomeListItem.Poster -> {
                     posterPositionsById.getOrPut(item.media.id) { ArrayList(1) } += index
                     val key = item.request?.cacheKey
-                    if (key == null) {
-                        metaIndexComplete = false
-                    } else {
+                    if (key != null) {
                         posterPositionsByCacheKey.getOrPut(key) { ArrayList(1) } += index
                     }
                 }
@@ -271,22 +267,6 @@ class HomeAdapter(
                 else -> Unit
             }
         }
-    }
-
-    /** 启动首屏为提速未预解析片名；首个元数据补丁到达时后台回填已预热缓存，再按需补建索引。 */
-    private fun ensureMetaIndex() {
-        if (metaIndexComplete) return
-        posterPositionsByCacheKey.clear()
-        items.forEachIndexed { index, item ->
-            if (item is HomeListItem.Poster) {
-                val key = item.request?.cacheKey
-                    ?: CoverQuery.fromTitle(item.media.title, item.media.durationMs)?.cacheKey
-                if (key != null) {
-                    posterPositionsByCacheKey.getOrPut(key) { ArrayList(1) } += index
-                }
-            }
-        }
-        metaIndexComplete = true
     }
 
     private class ContentDiff(
@@ -358,15 +338,19 @@ class HomeAdapter(
         fun bind(
             media: StoredMedia,
             refreshToken: Int,
+            adult: Boolean,
             position: Int,
             cover: MediaCoverRef?,
         ) {
             boundMedia = media
-            meta.text = MediaFormat.metaLine(media.date, media.durationMs, media.resolution)
-            resetFocusVisual()
-            onVisible(media.id)
             val mediaKey = "${media.id}|${media.albumArtUrl.orEmpty()}|${media.title}"
             val mediaChanged = mediaKey != boundMediaKey
+            if (mediaChanged) {
+                resetFocusVisual()
+                onVisible(media.id)
+            }
+            val line = MediaFormat.metaLine(media.date, media.durationMs, media.resolution)
+            if (meta.text != line) meta.text = line
             boundMediaKey = mediaKey
 
             // 封面：先同步查内存缓存立即显示，未命中再走限并发的后台读取解码。
@@ -405,18 +389,18 @@ class HomeAdapter(
             }
 
             // 标题：元数据仅走内存缓存，未命中先显示文件名解析名并异步读本地磁盘缓存（不联网）。
-            val titleKey = "$refreshToken|${media.title}|${media.durationMs}"
+            val titleKey = "$adult|$refreshToken|${media.title}|${media.durationMs}"
             if (titleKey != boundTitleKey) {
                 boundTitleKey = titleKey
                 titleJob?.cancel()
                 titleJob = null
-                val cached = titleResolver.cached(media.title, media.durationMs, refreshToken)
+                val cached = titleResolver.cached(media.title, media.durationMs, refreshToken, adult)
                 if (cached != null) {
                     MediaTitleUi.show(title, file, cached)
                 } else {
-                    MediaTitleUi.show(title, file, titleResolver.local(media.title))
+                    MediaTitleUi.show(title, file, MediaTitleUi.Display(media.title, null))
                     titleJob = scope.launch {
-                        val display = titleResolver.resolveLocal(media.title, media.durationMs, refreshToken)
+                        val display = titleResolver.resolveLocal(media.title, media.durationMs, refreshToken, adult)
                         if (boundTitleKey == titleKey) MediaTitleUi.show(title, file, display)
                     }
                 }
@@ -578,7 +562,7 @@ class ContinueAdapter(
                 if (cachedTitle != null) {
                     MediaTitleUi.show(title, file, cachedTitle)
                 } else {
-                    MediaTitleUi.show(title, file, titleResolver.local(media.title))
+                    MediaTitleUi.show(title, file, MediaTitleUi.Display(media.title, null))
                     titleJob = scope.launch {
                         val display = titleResolver.resolveLocal(media.title, media.durationMs)
                         if (loadedKey == key) MediaTitleUi.show(title, file, display)

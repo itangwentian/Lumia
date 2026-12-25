@@ -99,14 +99,32 @@ class RangeMediaDataSource(
 
     @Volatile
     private var totalLength: Long = -1L
+    private var start = -1L
+    private var window = ByteArray(0)
 
+    /** 部分电视在 setDataSource 时立即读取长度。预取首块，避免返回未知长度。 */
+    fun prime() {
+        readAt(0, ByteArray(4096), 0, 4096)
+    }
+
+    @Synchronized
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-        if (position < 0 || size <= 0 || offset < 0 || offset + size > buffer.size) {
+        if (size == 0) return 0
+        if (position < 0 || size < 0 || offset < 0 || offset + size > buffer.size) {
             throw IOException("readAt 参数非法")
         }
         budget.checkActive()
         if (totalLength >= 0 && position >= totalLength) return -1
-        val requestLength = minOf(size.toLong(), MAX_REQUEST_BYTES.toLong()).toInt()
+        if (position >= start && position < start + window.size) {
+            val index = (position - start).toInt()
+            val count = minOf(size, window.size - index)
+            System.arraycopy(window, index, buffer, offset, count)
+            return count
+        }
+        // MiniDLNA 对超过文件末尾的 Range 直接返回 416。
+        val preferred = size.coerceIn(256 * 1024, MAX_REQUEST_BYTES)
+        val requestLength = if (totalLength > 0) minOf(preferred.toLong(), totalLength - position).toInt()
+            else size.coerceIn(1, MAX_REQUEST_BYTES)
         val response = try {
             client.getRange(url, position, requestLength, allowCleartextLan = true, headers = headers)
         } catch (e: CoverStoppedException) {
@@ -121,8 +139,11 @@ class RangeMediaDataSource(
         val chunk = response.bytes
         if (chunk.isEmpty()) return -1
         budget.consume(chunk.size)
-        System.arraycopy(chunk, 0, buffer, offset, chunk.size)
-        return chunk.size
+        start = position
+        window = chunk
+        val count = minOf(size, chunk.size)
+        System.arraycopy(chunk, 0, buffer, offset, count)
+        return count
     }
 
     override fun getSize(): Long = totalLength
@@ -175,16 +196,23 @@ class FrameCoverExtractor(
             budget = budget,
             headers = mapOf("User-Agent" to VIDEO_USER_AGENT, "Accept" to "*/*"),
         )
+        var alternate: KeyFrameDecoder? = null
         try {
-            retriever.setDataSource(dataSource)
+            dataSource.prime()
+            try {
+                retriever.setDataSource(dataSource)
+            } catch (_: RuntimeException) {
+                alternate = KeyFrameDecoder(budget)
+                alternate.open(dataSource)
+            }
             val durationMs = durationHintMs?.takeIf { it > 0 }
-                ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.takeIf { it > 0 }
+                ?: retriever.takeIf { alternate == null }?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.takeIf { it > 0 }
             val points = if (manual) {
                 FrameSamplePolicy.manualPoints(durationMs, previousSampleMs, random)
             } else {
                 FrameSamplePolicy.autoPoints(durationMs)
             }
-            val scaledSize = scaledTarget(retriever)
+            val scaledSize = if (alternate == null) scaledTarget(retriever) else null
             var best: Bitmap? = null
             var bestPosition: Long? = null
             var bestScore = Double.NEGATIVE_INFINITY
@@ -200,7 +228,7 @@ class FrameCoverExtractor(
                     break
                 }
                 val frame = try {
-                    frameAt(retriever, point, scaledSize)
+                    if (alternate != null) alternate.frame(point) else frameAt(retriever, point, requireNotNull(scaledSize))
                 } catch (_: CoverStoppedException) {
                     null
                 } catch (_: Throwable) {
@@ -276,13 +304,15 @@ class FrameCoverExtractor(
                 return@withContext FrameExtractionResult.Cancelled(budget.bytesRead())
             }
             return@withContext FrameExtractionResult.Failed(stop ?: "stopped", budget.bytesRead())
-        } catch (_: Throwable) {
+        } catch (error: Throwable) {
+            if (com.dlna.tvplayer.BuildConfig.DEBUG) android.util.Log.w("FrameCover", error.javaClass.simpleName)
             val stop = budget.stopReason
             if (stop == FrameBudget.STOP_CANCELLED) {
                 return@withContext FrameExtractionResult.Cancelled(budget.bytesRead())
             }
             return@withContext FrameExtractionResult.Failed(stop ?: "retriever_failed", budget.bytesRead())
         } finally {
+            runCatching { alternate?.close() }
             runCatching { retriever.release() }
             runCatching { dataSource.close() }
         }
@@ -381,7 +411,8 @@ class FrameCoverExtractor(
     companion object {
         const val EMBEDDED_MAX_BYTES = 4 * 1024 * 1024
         private const val ANALYSIS_MAX_EDGE = 192
-        private const val MAX_FRAME_LONG_EDGE = 640
+        /** 取帧长边：需同时裁出 427×640 的竖版封面，640 长边在横版视频中只能裁出 240×360，放大后偏模糊。 */
+        private const val MAX_FRAME_LONG_EDGE = 1280
         private const val VIDEO_USER_AGENT = "DLNATvPlayer/CoverAgent"
     }
 }

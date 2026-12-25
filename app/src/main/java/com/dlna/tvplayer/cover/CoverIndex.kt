@@ -125,6 +125,8 @@ class SqliteCoverIndex(private val db: SQLiteDatabase) : CoverIndex {
                 if (record.identity.durationMs != null) put("duration_ms", record.identity.durationMs) else putNull("duration_ms")
                 put("width", record.width)
                 put("height", record.height)
+                if (record.landscapeFileName != null) put("landscape_file_name", record.landscapeFileName) else putNull("landscape_file_name")
+                if (record.frameSignature != null) put("frame_signature", record.frameSignature) else putNull("frame_signature")
             }
             db.insertWithOnConflict(MediaSchema.TABLE_COVERS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
             db.delete(MediaSchema.TABLE_COVER_FAILURES, "media_key = ?", arrayOf(record.mediaKey))
@@ -196,6 +198,8 @@ class SqliteCoverIndex(private val db: SQLiteDatabase) : CoverIndex {
             ),
             width = getInt(12),
             height = getInt(13),
+            landscapeFileName = if (isNull(14)) null else getString(14),
+            frameSignature = if (isNull(15)) null else getLong(15),
         )
     }
 
@@ -203,7 +207,7 @@ class SqliteCoverIndex(private val db: SQLiteDatabase) : CoverIndex {
         val COLUMNS = arrayOf(
             "media_key", "file_name", "source", "version", "updated_at", "sample_position_ms",
             "device_udn", "object_id", "dir_path", "media_file_name", "size_bytes", "duration_ms",
-            "width", "height",
+            "width", "height", "landscape_file_name", "frame_signature",
         )
     }
 }

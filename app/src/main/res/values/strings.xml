@@ -70,9 +70,9 @@
     <string name="player_seek_duration_of">/ %1$s</string>
     <string name="player_seek_speed">×%1$d</string>
     <string name="player_resume_hint">按左，从头播放</string>
-    <string name="player_playlist_title">播放列表 · 同目录其他视频</string>
+    <string name="player_playlist_title">播放列表 · 同分组其他视频</string>
     <string name="player_playlist_hint">左右选择，确认播放，按返回或下键收起</string>
-    <string name="player_playlist_empty">同目录没有其他可播放的视频</string>
+    <string name="player_playlist_empty">同分组没有其他可播放的视频</string>
     <string name="player_subtitle_panel_hint">上下选择，选中字幕校时后左右调节、确定键重置</string>
     <string name="player_audio_none">没有可选音轨</string>
     <string name="player_subtitle_none">无字幕</string>

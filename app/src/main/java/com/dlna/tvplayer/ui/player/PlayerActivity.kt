@@ -42,6 +42,7 @@ import com.dlna.tvplayer.subtitle.SubtitleDownloadResult
 import com.dlna.tvplayer.ui.MediaTitleResolver
 import com.dlna.tvplayer.ui.MediaTitleUi
 import com.dlna.tvplayer.ui.home.CoverQuery
+import com.dlna.tvplayer.ui.home.HomeListBuilder
 import com.dlna.tvplayer.ui.home.MediaFormat
 import com.dlna.tvplayer.ui.home.PosterLoader
 import com.dlna.tvplayer.ui.subtitle.SubtitleSearchActivity
@@ -58,7 +59,7 @@ import java.io.File
  * 有续播进度时提示“按左，从头播放”，5 秒内按左键立即从头播放。
  *
  * 页面不持有引擎，仅渲染应用级 [PlaybackSession] 的状态并转发操作；
- * 底部仅保留进度条与时间；按下键横向展示同目录其他可播放视频，菜单键打开字幕与音轨面板；
+ * 底部仅保留进度条与时间；按下键横向展示同分组其他可播放视频，菜单键打开字幕与音轨面板；
  * 返回键在面板/播放列表与控制栏均关闭时切换为小窗并关闭页面。
  */
 class PlayerActivity : ComponentActivity() {
@@ -215,6 +216,7 @@ class PlayerActivity : ComponentActivity() {
             titleResolver = titleResolver,
             scope = lifecycleScope,
             onClick = { media -> switchToMedia(media.id) },
+            isAdultMedia = ::isAdultMedia,
             coverResolver = { media -> resolveSavedCover(media) },
         )
         binding.playerPlaylistList.layoutManager =
@@ -263,6 +265,13 @@ class PlayerActivity : ComponentActivity() {
     // ---------------- 会话状态渲染 ----------------
 
     /** 顶栏片名：先显示本地解析结果，网络元数据返回后替换为交叉对比后的最优中文名。 */
+    private suspend fun isAdultMedia(id: Long): Boolean = withContext(Dispatchers.IO) {
+        val media = container.mediaStore.byId(id) ?: return@withContext false
+        val (titles, parents) = container.mediaStore.directoryMaps(media.deviceId)
+        CoverTargets.dirPathOf(media, titles, parents)?.split('/')
+            ?.any(com.dlna.tvplayer.data.AdultDirectory::isAdultTitle) == true
+    }
+
     private fun renderTitle(rawTitle: String, durationMs: Long?) {
         if (playerTitleRaw != rawTitle || playerTitleDurationMs != durationMs) {
             playerTitleRaw = rawTitle
@@ -274,7 +283,7 @@ class PlayerActivity : ComponentActivity() {
             MediaTitleUi.show(binding.playerTitle, binding.playerFile, local)
             val currentId = mediaId
             playerTitleJob = lifecycleScope.launch {
-                val display = titleResolver.resolve(rawTitle, allowFetch = true, durationMs = durationMs)
+                val display = titleResolver.resolve(rawTitle, allowFetch = true, durationMs = durationMs, adult = isAdultMedia(currentId))
                 if (mediaId == currentId && playerTitleRaw == rawTitle && playerTitleDurationMs == durationMs) {
                     playerTitleDisplay = display
                     MediaTitleUi.show(binding.playerTitle, binding.playerFile, display)
@@ -826,7 +835,7 @@ class PlayerActivity : ComponentActivity() {
             getString(R.string.player_offset_item, session.state.value.subtitleOffsetMs)
     }
 
-    // ---------------- 同目录播放列表 ----------------
+    // ---------------- 同分组播放列表 ----------------
 
     private fun togglePlaylist() {
         if (playlistVisible) closePlaylist() else openPlaylist()
@@ -854,7 +863,7 @@ class PlayerActivity : ComponentActivity() {
     private suspend fun loadPlaylistItems(mediaId: Long): List<StoredMedia> {
         val mediaStore = (application as TvPlayerApp).container.mediaStore
         return withContext(Dispatchers.IO) {
-            mediaStore.sameDirectoryVideos(mediaId)
+            HomeListBuilder.groupVideosOf(mediaStore, mediaId).filter { it.id != mediaId }
         }
     }
 
@@ -932,6 +941,7 @@ class PlayerActivity : ComponentActivity() {
         private val titleResolver: MediaTitleResolver,
         private val scope: CoroutineScope,
         private val onClick: (StoredMedia) -> Unit,
+        private val isAdultMedia: suspend (Long) -> Boolean,
         private val coverResolver: suspend (StoredMedia) -> Pair<String, Int>?,
     ) : RecyclerView.Adapter<PlaylistAdapter.Holder>() {
 
@@ -988,7 +998,7 @@ class PlayerActivity : ComponentActivity() {
                     }
                     if (loadedKey == key && bitmap != null) cover.setImageBitmap(bitmap)
                     // 网络元数据返回后再把中文名替换为交叉对比后的最优结果。
-                    val display = titleResolver.resolve(media.title, allowFetch = true, durationMs = media.durationMs)
+                    val display = titleResolver.resolve(media.title, allowFetch = true, durationMs = media.durationMs, adult = isAdultMedia(media.id))
                     if (loadedKey == key) MediaTitleUi.show(title, file, display)
                 }
             }

@@ -13,6 +13,12 @@ data class ProcessedCover(
     val signature: Long,
 )
 
+/** 截帧封面的双版本：竖版作为首页封面，横版作为详情页海报。 */
+data class ProcessedFrameCovers(
+    val portrait: ProcessedCover,
+    val landscape: ProcessedCover,
+)
+
 /**
  * 封面图片编解码与格式转换：
  * - 边界解码校验可解码性与尺寸，避免大图整张解码；
@@ -83,24 +89,45 @@ object CoverImageCodec {
      * 失败返回 null（调用方继续下一来源）。
      */
     fun process(bytes: ByteArray): ProcessedCover? {
+        val signature = validateAndSignature(bytes) ?: return null
+        val dims = dimensions(bytes) ?: return null
+        val target = FrameSamplePolicy.targetSize(dims.first, dims.second)
+        return render(bytes, target.first, target.second, signature)
+    }
+
+    /**
+     * 截帧封面同时输出竖版（2:3 首页封面）与横版（16:9 详情页海报）两个版本，均为同一帧中心裁切。
+     * 失败返回 null（调用方按无效帧处理）。
+     */
+    fun processFrame(bytes: ByteArray): ProcessedFrameCovers? {
+        val signature = validateAndSignature(bytes) ?: return null
+        val portraitSize = FrameSamplePolicy.PORTRAIT_SIZE
+        val portrait = render(bytes, portraitSize.first, portraitSize.second, signature) ?: return null
+        val landscapeSize = FrameSamplePolicy.LANDSCAPE_SIZE
+        val landscape = render(bytes, landscapeSize.first, landscapeSize.second, signature) ?: return null
+        return ProcessedFrameCovers(portrait, landscape)
+    }
+
+    /** 尺寸、可接受度校验并计算整帧签名；不合格返回 null。 */
+    private fun validateAndSignature(bytes: ByteArray): Long? {
         val dims = dimensions(bytes) ?: return null
         if (!ImageQualityPolicy.sizeValid(dims.first, dims.second)) return null
         val analysis = decodeAnalysis(bytes) ?: return null
-        val signature: Long
-        try {
+        return try {
             val pixels = pixelsOf(analysis)
             val quality = ImageQualityPolicy.assessCover(analysis.width, analysis.height, pixels)
             if (!quality.acceptable) return null
-            signature = FrameSamplePolicy.signature(analysis.width, analysis.height, pixels)
+            FrameSamplePolicy.signature(analysis.width, analysis.height, pixels)
         } finally {
             analysis.recycle()
         }
+    }
 
+    /** 按目标尺寸中心裁切并编码为 WebP。 */
+    private fun render(bytes: ByteArray, targetWidth: Int, targetHeight: Int, signature: Long): ProcessedCover? {
+        val dims = dimensions(bytes) ?: return null
         val sourceWidth = dims.first
         val sourceHeight = dims.second
-        val target = FrameSamplePolicy.targetSize(sourceWidth, sourceHeight)
-        val targetWidth = target.first
-        val targetHeight = target.second
         val targetAspect = targetWidth.toDouble() / targetHeight.toDouble()
 
         var sample = 1

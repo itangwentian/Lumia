@@ -54,9 +54,23 @@ class CoverStore(
     /** 清理累计失败达到阈值的退避记录；已保存封面与其索引不受影响。 */
     fun purgeStaleFailures(threshold: Int): Int = index.deleteFailuresAtLeast(threshold)
 
-    /** 读取校验通过的封面字节；文件丢失/损坏时视为无有效缓存并清理索引，允许重建。 */
-    fun readValid(mediaKey: String): Pair<CoverRecord, ByteArray>? {
+    /**
+     * 读取校验通过的封面字节；[landscape] 为 true 时读取截帧附带的横版详情页海报。
+     * 主封面文件丢失/损坏时视为无有效缓存并清理索引，允许重建；横版缺失仅返回 null，不影响主封面。
+     */
+    fun readValid(mediaKey: String, landscape: Boolean = false): Pair<CoverRecord, ByteArray>? {
         val record = index.find(mediaKey) ?: return null
+        if (landscape) {
+            val landscapeName = record.landscapeFileName ?: return null
+            val file = File(directory, landscapeName)
+            if (!file.isFile) return null
+            val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+            if (bytes.isEmpty() || !runCatching { validator(bytes) }.getOrDefault(false)) {
+                runCatching { file.delete() }
+                return null
+            }
+            return record to bytes
+        }
         val file = File(directory, record.fileName)
         if (!file.isFile) {
             index.delete(mediaKey)
@@ -71,11 +85,12 @@ class CoverStore(
         return record to bytes
     }
 
-    /** 读取当前已保存封面（不校验版本），供界面只读显示。 */
-    fun readBytes(mediaKey: String): ByteArray? = readValid(mediaKey)?.second
+    /** 读取当前已保存封面（不校验版本），供界面只读显示；[landscape] 读取横版详情页海报。 */
+    fun readBytes(mediaKey: String, landscape: Boolean = false): ByteArray? = readValid(mediaKey, landscape)?.second
 
     /**
      * 保存新封面。expectedVersion 为任务开始前读取的版本，用于防止旧任务结果覆盖新图。
+     * [landscapeBytes] 为截帧封面的横版图（详情页海报）；[frameSignature] 为整帧签名。
      * 返回 null 表示版本过期、校验失败或写盘失败（旧版本保持不变）。
      */
     fun save(
@@ -87,9 +102,14 @@ class CoverStore(
         height: Int,
         samplePositionMs: Long?,
         identity: CoverIdentity,
+        landscapeBytes: ByteArray? = null,
+        frameSignature: Long? = null,
     ): CoverRecord? {
         if (bytes.isEmpty()) return null
         if (!runCatching { validator(bytes) }.getOrDefault(false)) return null
+        val validLandscape = landscapeBytes?.takeIf {
+            it.isNotEmpty() && runCatching { validator(it) }.getOrDefault(false)
+        }
         val current = index.find(mediaKey)
         val currentVersion = current?.version ?: 0
         if (expectedVersion != null && currentVersion != expectedVersion) return null
@@ -97,23 +117,12 @@ class CoverStore(
         val nextVersion = currentVersion + 1
         val fileName = buildFileName(mediaKey, nextVersion)
         val target = File(directory, fileName)
-        val temp = File(directory, "$fileName.tmp")
-        val written = runCatching {
-            FileOutputStream(temp).use { out ->
-                out.write(bytes)
-                out.flush()
-                out.fd.sync()
-            }
-            true
-        }.getOrDefault(false)
-        if (!written || !temp.isFile || temp.length().toLong() != bytes.size.toLong()) {
-            runCatching { temp.delete() }
-            return null
-        }
-        if (target.exists()) runCatching { target.delete() }
-        val renamed = runCatching { temp.renameTo(target) }.getOrDefault(false)
-        if (!renamed || !target.isFile) {
-            runCatching { temp.delete() }
+        val written = writeFile(target, bytes)
+        if (!written) return null
+        val landscapeFileName = validLandscape?.let { buildLandscapeFileName(mediaKey, nextVersion) }
+        val landscapeTarget = landscapeFileName?.let { File(directory, it) }
+        if (validLandscape != null && landscapeTarget != null && !writeFile(landscapeTarget, validLandscape)) {
+            runCatching { target.delete() }
             return null
         }
         val record = CoverRecord(
@@ -126,18 +135,48 @@ class CoverStore(
             width = width,
             height = height,
             identity = identity,
+            landscapeFileName = landscapeFileName,
+            frameSignature = frameSignature,
         )
         val committed = runCatching { index.replace(record, expectedVersion) }.getOrDefault(false)
         if (!committed) {
             // 事务失败：删除新文件，保留旧版本与旧索引。
             runCatching { target.delete() }
+            landscapeTarget?.let { runCatching { it.delete() } }
             return null
         }
         // 提交成功后再清理旧文件。
         if (current != null && current.fileName != fileName) {
             runCatching { File(directory, current.fileName).delete() }
         }
+        current?.landscapeFileName?.takeIf { it != landscapeFileName }?.let {
+            if (it != current?.fileName) runCatching { File(directory, it).delete() }
+        }
         return record
+    }
+
+    /** 同目录临时文件写入并同步后重命名为目标文件；失败时清理临时文件。 */
+    private fun writeFile(target: File, bytes: ByteArray): Boolean {
+        val temp = File(target.parentFile, "${target.name}.tmp")
+        val written = runCatching {
+            FileOutputStream(temp).use { out ->
+                out.write(bytes)
+                out.flush()
+                out.fd.sync()
+            }
+            true
+        }.getOrDefault(false)
+        if (!written || !temp.isFile || temp.length().toLong() != bytes.size.toLong()) {
+            runCatching { temp.delete() }
+            return false
+        }
+        if (target.exists()) runCatching { target.delete() }
+        val renamed = runCatching { temp.renameTo(target) }.getOrDefault(false)
+        if (!renamed || !target.isFile) {
+            runCatching { temp.delete() }
+            return false
+        }
+        return true
     }
 
     fun markFailure(mediaKey: String, reason: String) {
@@ -167,6 +206,11 @@ class CoverStore(
     private fun buildFileName(mediaKey: String, version: Int): String {
         val hash = sha256Hex(mediaKey).take(24)
         return "cover_${hash}_v$version.webp"
+    }
+
+    private fun buildLandscapeFileName(mediaKey: String, version: Int): String {
+        val hash = sha256Hex(mediaKey).take(24)
+        return "cover_${hash}_v${version}_landscape.webp"
     }
 
     companion object {

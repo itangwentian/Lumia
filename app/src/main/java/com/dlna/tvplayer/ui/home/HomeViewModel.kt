@@ -7,8 +7,10 @@ import com.dlna.tvplayer.AppContainer
 import com.dlna.tvplayer.R
 import com.dlna.tvplayer.TvPlayerApp
 import com.dlna.tvplayer.cover.CoverOutcome
+import com.dlna.tvplayer.cover.CoverSource
 import com.dlna.tvplayer.cover.CoverTarget
 import com.dlna.tvplayer.cover.CoverTargets
+import com.dlna.tvplayer.cover.isAdult
 import com.dlna.tvplayer.data.ContinueItem
 import com.dlna.tvplayer.data.StoredMedia
 import com.dlna.tvplayer.dlna.DeviceRepository
@@ -91,6 +93,13 @@ sealed class HomeEvent {
 /** 用户手动发起的更新类型：更新封面或更新元数据。 */
 enum class ManualUpdateAction { COVER, METADATA }
 
+/**
+ * 手动更新封面失败后是否应重新截帧保底：尚无封面或当前封面本身来自截帧。
+ * 不按目录是否判定为 ADULT 限制，ADULT 内容也可能存放在普通目录中。
+ */
+internal fun shouldRecaptureFrameCover(currentSource: CoverSource?): Boolean =
+    currentSource == null || currentSource == CoverSource.VIDEO_FRAME
+
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val container: AppContainer = (application as TvPlayerApp).container
@@ -116,6 +125,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private var lastScanRefreshAt = 0L
     /** 本次进程内自动封面入队时间：避免扫描/刷新反复为排队中的条目重复查询与入队。 */
     private val autoEnqueuedAt = HashMap<String, Long>()
+    private var adultCoverJob: Job? = null
     private var backfillJob: Job? = null
     /** 本次进程内已尝试过补全的片名，避免每次刷新首页都重复请求同一部影片。 */
     private val backfillAttempted = mutableSetOf<String>()
@@ -235,25 +245,42 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
      * 后台补全元数据：首页数据就绪后汇总仍缺少封面与影视信息的视频并限量并发拉取，
      * 无需用户手动触发；已有完整元数据的视频保持不动，本次进程内已尝试过的片名不再重复请求。
      */
+    fun requestFor(media: StoredMedia) = CoverQuery.fromTitle(
+        media.title, media.durationMs, HomeListBuilder.isInHiddenDirectory(uiState.value, media),
+    )
+
     private fun scheduleMetadataBackfill(videos: List<StoredMedia>) {
         if (backfillJob?.isActive == true) return
         backfillJob = viewModelScope.launch {
+            val adultTargets = coverTargets.values.map { it.second }
+                .filter { it.identity.isAdult && it.titleKey != null }
+                .distinctBy { it.mediaKey }
+                .groupBy { it.titleKey }
+            fun queueMatchedCovers(request: CoverRequest) {
+                val targets = adultTargets[request.cacheKey] ?: return
+                val meta = container.mediaMetadata.peekMemory(request) ?: return
+                if (!meta.found || meta.coverUrl.isNullOrBlank()) return
+                targets.forEach { container.coverEngine.enqueueAuto(it, metadataFetchedAt = meta.fetchedAt) }
+            }
             // 片名解析与本地元数据判定都放在 IO，避免阻塞主线程。
             val missing = withContext(Dispatchers.IO) {
                 val localCoverKeys = videos
                     .filter { !it.albumArtUrl.isNullOrBlank() }
-                    .mapNotNull { CoverQuery.fromTitle(it.title, it.durationMs)?.cacheKey }
+                    .mapNotNull { requestFor(it)?.cacheKey }
                     .toSet()
                 videos
-                    .mapNotNull { CoverQuery.fromTitle(it.title, it.durationMs) }
+                    .mapNotNull { requestFor(it) }
                     .distinctBy { it.cacheKey }
-                    .filter { backfillAttempted.add(it.cacheKey) }
+                    .sortedByDescending { it.hasProductCode }
+                    .filter { !it.fingerprintOnly && backfillAttempted.add(it.cacheKey) }
                     .map { request ->
                         val hasLocalCover = request.cacheKey in localCoverKeys
                         Triple(request, hasLocalCover, container.mediaMetadata.hasInaccurateCache(request))
                     }
                     .filter { (request, hasLocalCover, _) ->
-                        container.mediaMetadata.needsFetch(request, hasLocalCover)
+                        val needed = container.mediaMetadata.needsFetch(request, hasLocalCover)
+                        if (!needed && request.adult) queueMatchedCovers(request)
+                        needed
                     }
             }
             if (missing.isEmpty()) return@launch
@@ -268,6 +295,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         if (updated) {
                             requestMetaRefresh(request.cacheKey)
+                            if (request.adult && !replacedInaccurate) queueMatchedCovers(request)
                             // 旧串片缓存被纠正后，已保存的旧封面也要按新元数据重新获取。
                             if (replacedInaccurate) refreshCoversForTitleKey(request.cacheKey, videos)
                         }
@@ -282,7 +310,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun refreshCoversForTitleKey(titleKey: String, videos: List<StoredMedia>) {
         val seen = HashSet<String>()
         for (media in videos) {
-            val request = CoverQuery.fromTitle(media.title, media.durationMs) ?: continue
+            val request = requestFor(media) ?: continue
             if (request.cacheKey != titleKey) continue
             val resolved = coverTargets[media.id]
                 ?: withContext(Dispatchers.IO) { resolveCoverTarget(media) }?.also { coverTargets[media.id] = it }
@@ -336,7 +364,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
      */
     private fun startManualUpdate(media: StoredMedia, action: ManualUpdateAction) {
         val app = getApplication<Application>()
-        val request = CoverQuery.fromTitle(media.title, media.durationMs) ?: return
+        val request = requestFor(media) ?: return
         if (!manualSearching.add(media.id)) return
         if (action == ManualUpdateAction.COVER) {
             if (media.id in _uiState.value.coversUpdating) {
@@ -354,9 +382,20 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     container.mediaMetadata.findCandidates(request)
                 }
                 when {
-                    candidates.isEmpty() -> _events.tryEmit(
-                        HomeEvent.Message(app.getString(R.string.manual_match_empty)),
-                    )
+                    candidates.isEmpty() -> {
+                        val fallback = if (action == ManualUpdateAction.COVER) {
+                            recaptureFrameCoverFallback(media)
+                        } else {
+                            null
+                        }
+                        if (fallback == null) {
+                            _events.tryEmit(
+                                HomeEvent.Message(app.getString(R.string.manual_match_empty)),
+                            )
+                        } else {
+                            reportFrameRecaptureOutcome(app, media, fallback.first, fallback.second)
+                        }
+                    }
 
                     candidates.size == 1 -> applyCandidateInternal(media, action, request, candidates.first())
 
@@ -373,7 +412,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 用户从候选菜单选定后调用：固定该候选的元数据并刷新对应封面。 */
     fun applyManualCandidate(media: StoredMedia, action: ManualUpdateAction, candidate: MetadataCandidate) {
-        val request = CoverQuery.fromTitle(media.title, media.durationMs) ?: return
+        val request = requestFor(media) ?: return
         if (!manualSearching.add(media.id)) return
         if (action == ManualUpdateAction.COVER) {
             if (media.id in _uiState.value.coversUpdating) {
@@ -405,7 +444,16 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             container.mediaMetadata.applyCandidate(request, candidate)
         }
         if (chosen == null) {
-            _events.tryEmit(HomeEvent.Message(app.getString(R.string.manual_match_failed_keep)))
+            val fallback = if (action == ManualUpdateAction.COVER) {
+                recaptureFrameCoverFallback(media)
+            } else {
+                null
+            }
+            if (fallback != null) {
+                reportFrameRecaptureOutcome(app, media, fallback.first, fallback.second)
+            } else {
+                _events.tryEmit(HomeEvent.Message(app.getString(R.string.manual_match_failed_keep)))
+            }
             return
         }
         pendingMetaKeys += request.cacheKey
@@ -425,7 +473,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
         val (key, target) = resolved
         coverTargets[media.id] = resolved
-        when (val outcome = container.coverEngine.updateCover(target)) {
+        val frameFallbackEligible = action == ManualUpdateAction.COVER && isFrameFallbackEligible(key)
+        var outcome = container.coverEngine.updateCover(target)
+        // 尚无封面或为截帧保底封面时，在线更新失败改用不同关键帧重新截取封面。
+        if (frameFallbackEligible && outcome is CoverOutcome.Failure) {
+            outcome = container.coverEngine.recaptureFrameCover(target)
+        }
+        when (outcome) {
             is CoverOutcome.Success -> {
                 applyCoverForMedia(media.id, key, outcome.record.version)
                 val message = if (action == ManualUpdateAction.METADATA) {
@@ -458,6 +512,55 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     else -> R.string.cover_unavailable
                 }
                 _events.tryEmit(HomeEvent.Message(app.getString(message)))
+            }
+        }
+    }
+
+    /**
+     * 判断该视频是否可走截帧保底：在线封面获取失败且尚无封面，或当前封面本身来自视频截帧。
+     */
+    private suspend fun isFrameFallbackEligible(key: String): Boolean =
+        withContext(Dispatchers.IO) {
+            shouldRecaptureFrameCover(container.coverStore.record(key)?.source)
+        }
+
+    /** 手动更新封面失败后，跳过在线来源改用关键帧重新截帧；不适用时返回 null。 */
+    private suspend fun recaptureFrameCoverFallback(media: StoredMedia): Pair<String, CoverOutcome>? {
+        val resolved = coverTargets[media.id]
+            ?: withContext(Dispatchers.IO) { resolveCoverTarget(media) }
+            ?: return null
+        val (key, target) = resolved
+        if (!isFrameFallbackEligible(key)) return null
+        coverTargets[media.id] = resolved
+        return key to container.coverEngine.recaptureFrameCover(target)
+    }
+
+    private fun reportFrameRecaptureOutcome(
+        app: Application,
+        media: StoredMedia,
+        key: String,
+        outcome: CoverOutcome,
+    ) {
+        when (outcome) {
+            is CoverOutcome.Success -> {
+                applyCoverForMedia(media.id, key, outcome.record.version)
+                _events.tryEmit(HomeEvent.Message(app.getString(R.string.cover_updated)))
+            }
+
+            is CoverOutcome.NoDifferentFrame -> _events.tryEmit(
+                HomeEvent.Message(app.getString(R.string.cover_no_different)),
+            )
+
+            is CoverOutcome.Failure -> {
+                val hasOld = outcome.hadPrevious ||
+                    (_uiState.value.covers[media.id]?.version ?: 0) > 0
+                _events.tryEmit(
+                    HomeEvent.Message(
+                        app.getString(
+                            if (hasOld) R.string.cover_update_failed_keep else R.string.cover_unavailable,
+                        ),
+                    ),
+                )
             }
         }
     }
@@ -546,7 +649,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             directoryTitles = titles,
             directoryParents = parents,
             controlUrl = device.controlUrl,
-            titleKey = CoverQuery.fromTitle(media.title, media.durationMs)?.cacheKey,
+            titleKey = requestFor(media)?.cacheKey,
         )
     }
 
@@ -726,6 +829,19 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 container.coverEngine.enqueueAuto(target, priority)
             }
             scheduleMetadataBackfill(snapshot.displayedVideos)
+            // 后台低优先级逐个补齐，避免同时派发整库网络请求。解锁只控制首页展示。
+            if (adultCoverJob?.isActive != true) {
+                val targets = snapshot.targets.values.map { it.second }
+                    .filter { it.identity.isAdult && it.mediaKey !in savedKeys }
+                    .distinctBy { it.mediaKey }
+                    .sortedByDescending { it.title.startsWith(com.dlna.tvplayer.metadata.AdultNameResolver.UNKNOWN) }
+                adultCoverJob = viewModelScope.launch(Dispatchers.IO) {
+                    for (target in targets) {
+                        ensureActive()
+                        container.coverEngine.requestAuto(target, -1L)
+                    }
+                }
+            }
     }
 
     /** 在 IO 线程构建列表快照：解析每个视频的封面 mediaKey/版本，并收集需自动获取的缺失封面。 */
@@ -748,7 +864,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
         // 只对首页实际展示的影片解析封面与队列，聚合目录副本/非视频条目不参与。
         val displayedCandidates = HomeListBuilder.displayedVideoCandidates(candidates, titles, parents)
-        val displayed = container.mediaStore.recentVideosByIds(displayedCandidates.map { it.id })
+        val originals = container.mediaStore.recentVideosByIds(displayedCandidates.map { it.id })
+        val dirs = HomeUiState(directoryTitles = titles, directoryParents = parents)
+        val displayed = container.adultNames.prepare(originals) { HomeListBuilder.isInHiddenDirectory(dirs, it) }
         // 一次性批量读取封面索引与失败记录，后续解析全部走内存，消除逐条 SQLite 查询的 N+1。
         val coverSnapshot = coverSnapshotAsync.await()
         val targets = HashMap<Long, Pair<String, CoverTarget>>()
@@ -773,7 +891,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 identity = identity,
                 mediaKey = mediaKey,
                 controlUrl = device.controlUrl,
-                titleKey = CoverQuery.fromTitle(media.title, media.durationMs)?.cacheKey,
+                titleKey = CoverQuery.fromTitle(media.title, media.durationMs, identity.isAdult)?.cacheKey,
             )
             targets[media.id] = mediaKey to target
             val version = coverSnapshot.version(mediaKey)

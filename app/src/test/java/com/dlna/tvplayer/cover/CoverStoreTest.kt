@@ -57,8 +57,11 @@ class CoverStoreTest {
 
     private val validBytes = "VALID-COVER-DATA".toByteArray()
     private val otherBytes = "OTHER-VALID-COVER".toByteArray()
+    private val landscapeBytes = "LANDSCAPE-COVER".toByteArray()
     private val validator: (ByteArray) -> Boolean = { bytes ->
-        bytes.contentEquals(validBytes) || bytes.contentEquals(otherBytes)
+        bytes.contentEquals(validBytes) ||
+            bytes.contentEquals(otherBytes) ||
+            bytes.contentEquals(landscapeBytes)
     }
 
     private fun identity(objectId: String = "obj-1", fileName: String = "movie.mp4") =
@@ -83,6 +86,8 @@ class CoverStoreTest {
         bytes: ByteArray = validBytes,
         source: CoverSource = CoverSource.DLNA_ALBUM_ART,
         samplePositionMs: Long? = null,
+        landscapeBytes: ByteArray? = null,
+        frameSignature: Long? = null,
     ): CoverRecord? = store.save(
         mediaKey = key,
         expectedVersion = expectedVersion,
@@ -92,7 +97,35 @@ class CoverStoreTest {
         height = 360,
         samplePositionMs = samplePositionMs,
         identity = identity(),
+        landscapeBytes = landscapeBytes,
+        frameSignature = frameSignature,
     )
+
+    @Test
+    fun frameCoverSavesPortraitAndLandscapeAndCleansUpOldLandscape() {
+        val (store, _) = newStore()
+        val key = "dlna:key"
+        val first = save(
+            store, key, null,
+            bytes = validBytes,
+            source = CoverSource.VIDEO_FRAME,
+            landscapeBytes = landscapeBytes,
+            frameSignature = 42L,
+        )!!
+        val landscapeName = first.landscapeFileName
+        assertNotNull(landscapeName)
+        assertEquals(42L, first.frameSignature)
+        assertTrue(store.readValid(key)!!.second.contentEquals(validBytes))
+        assertTrue(store.readValid(key, landscape = true)!!.second.contentEquals(landscapeBytes))
+        val landscapeFile = File(File(temp.root, "covers"), landscapeName!!)
+        assertTrue(landscapeFile.isFile)
+
+        // 新版本不再带横版图时，旧横版文件应一并清理。
+        val second = save(store, key, expectedVersion = 1, bytes = otherBytes)!!
+        assertNull(second.landscapeFileName)
+        assertNull(store.readValid(key, landscape = true))
+        assertFalse(landscapeFile.exists())
+    }
 
     @Test
     fun saveWritesFileAndIndexAndReadValidReturnsBytes() {

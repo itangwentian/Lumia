@@ -33,9 +33,13 @@ data class ReviewFetchResult(
     val maoyanId: String? = null,
     val maoyanCursor: Int = 0,
     val maoyanExhausted: Boolean = true,
+    val tmdbId: Int? = null,
+    val tmdbType: String? = null,
+    val tmdbPage: Int = 0,
+    val tmdbExhausted: Boolean = true,
 ) {
     /** 所有来源都没有更多时才算整体到底。 */
-    val exhausted: Boolean get() = doubanExhausted && maoyanExhausted
+    val exhausted: Boolean get() = doubanExhausted && maoyanExhausted && tmdbExhausted
 }
 
 internal data class DoubanDetail(

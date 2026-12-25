@@ -68,6 +68,7 @@ data class MediaMetadata(
     val reviews: List<MediaReview> = emptyList(),
     /** 影评抓取版本，低于 [REVIEWS_REVISION] 的旧缓存会在进入介绍页时补全多来源影评。 */
     val reviewsRevision: Int = 0,
+    val tmdbReviewPage: Int = 0,
     /** 豆瓣影评下一页起始偏移，0 表示旧缓存未记录（按首屏条数续抓）。 */
     val doubanReviewCursor: Int = 0,
     /** 豆瓣影评是否已没有更多。 */
@@ -85,6 +86,10 @@ data class MediaMetadata(
     /** 用户手动从候选列表选定的元数据：固定使用该结果，自动抓取不再覆盖，直到下次手动更新。 */
     val pinned: Boolean = false,
 ) {
+    val usesTmdbReviews: Boolean get() = key.startsWith("adult:")
+    val requiredReviewsRevision: Int get() = if (usesTmdbReviews) 3 else REVIEWS_REVISION
+    val needsReviews: Boolean get() = found && reviewsRevision < requiredReviewsRevision
+
     val isComplete: Boolean
         get() = isDetailReady() && reviews.any { it.content.isNotBlank() }
 
@@ -93,7 +98,9 @@ data class MediaMetadata(
      * [hasLocalCover] 表示 DLNA 提供了本地封面地址，可在豆瓣封面缺失时替代。
      */
     fun isDetailReady(hasLocalCover: Boolean = false): Boolean =
-        found && (!intro.isNullOrBlank() || !episodeOverview.isNullOrBlank()) &&
+        found && (!intro.isNullOrBlank() || !episodeOverview.isNullOrBlank() ||
+            (key.startsWith("adult:") && coverUrl?.startsWith("https://thumb.theporndb.net/") == true &&
+                (actors.isNotEmpty() || companies.isNotEmpty() || !pubdate.isNullOrBlank()))) &&
             (!coverUrl.isNullOrBlank() || hasLocalCover)
 
     fun toJson(): String = MiniJson.stringify(
@@ -144,6 +151,7 @@ data class MediaMetadata(
                 )
             },
             "reviewsRevision" to reviewsRevision,
+            "tmdbReviewPage" to tmdbReviewPage,
             "doubanReviewCursor" to doubanReviewCursor,
             "doubanReviewsExhausted" to doubanReviewsExhausted,
             "maoyanId" to maoyanId,
@@ -231,6 +239,7 @@ data class MediaMetadata(
                     tmdbType = root.jsonString("tmdbType"),
                     originalTitle = root.jsonString("originalTitle"),
                     reviews = reviews,
+                    tmdbReviewPage = root.jsonInt("tmdbReviewPage") ?: 0,
                     reviewsRevision = root.jsonInt("reviewsRevision") ?: 0,
                     doubanReviewCursor = root.jsonInt("doubanReviewCursor") ?: 0,
                     doubanReviewsExhausted = root["doubanReviewsExhausted"] as? Boolean ?: false,

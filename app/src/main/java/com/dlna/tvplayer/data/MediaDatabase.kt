@@ -9,7 +9,7 @@ import java.io.File
 /** 表结构与版本常量，独立于 `SQLiteOpenHelper` 以便单元测试直接校验。 */
 object MediaSchema {
 
-    const val VERSION = 9
+    const val VERSION = 10
 
     /** 同一影片连续未命中达到该次数且从未成功匹配时，才允许清理其本地缓存。 */
     const val CACHE_MISS_CLEANUP_THRESHOLD = 50
@@ -40,7 +40,9 @@ object MediaSchema {
             size_bytes INTEGER,
             duration_ms INTEGER,
             width INTEGER NOT NULL DEFAULT 0,
-            height INTEGER NOT NULL DEFAULT 0
+            height INTEGER NOT NULL DEFAULT 0,
+            landscape_file_name TEXT,
+            frame_signature INTEGER
         )
     """.trimIndent()
 
@@ -216,6 +218,10 @@ class MediaDatabase(context: Context) : SQLiteOpenHelper(
         }
         if (oldVersion < 9) {
             MediaSchema.cacheMissMigration(oldVersion)?.let(db::execSQL)
+        }
+        if (oldVersion < 10) {
+            db.execSQL("ALTER TABLE ${MediaSchema.TABLE_COVERS} ADD COLUMN landscape_file_name TEXT")
+            db.execSQL("ALTER TABLE ${MediaSchema.TABLE_COVERS} ADD COLUMN frame_signature INTEGER")
         }
     }
 

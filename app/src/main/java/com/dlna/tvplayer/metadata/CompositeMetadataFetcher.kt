@@ -12,7 +12,7 @@ import kotlin.coroutines.coroutineContext
 
 /**
  * 多来源元数据抓取：豆瓣（rexxar）+ TMDB 并发抓取基础资料后按字段缺口合并，
- * 两个来源各自独立失败不影响对方；影评仍由豆瓣/猫眼单独补全。
+ * 两个来源各自独立失败不影响对方；ADULT 影评仅来自 TMDB，其余由豆瓣/猫眼补全。
  */
 class CompositeMetadataFetcher(
     private val douban: DoubanMetadataFetcher = DoubanMetadataFetcher(),
@@ -24,6 +24,12 @@ class CompositeMetadataFetcher(
         withContext(Dispatchers.IO) {
             val signal = FetchErrorSignal()
             withContext(signal) {
+                if (request.adult) {
+                    if (request.fingerprintOnly) return@withContext MetadataFetchResult.noMatch()
+                    safe { ThePornDb.fetch(request, clock()) }?.let {
+                        return@withContext MetadataFetchResult.matched(it)
+                    }
+                }
                 coroutineScope {
                     val doubanDeferred = async { safe { douban.fetchBasic(request) } }
                     val tmdbDeferred = async { safe { tmdb.fetch(request) } }
@@ -41,6 +47,12 @@ class CompositeMetadataFetcher(
 
     override suspend fun searchCandidates(request: CoverRequest): List<MetadataCandidate> =
         withContext(Dispatchers.IO) {
+            if (request.fingerprintOnly) return@withContext emptyList()
+            if (request.adult) {
+                safe { ThePornDb.fetch(request, clock()) }?.let {
+                    return@withContext listOf(MetadataCandidate(it.title, year = it.year, tpdb = it))
+                }
+            }
             coroutineScope {
                 val doubanDeferred = async { safe { douban.searchManualCandidates(request) } }
                 val tmdbDeferred = async { safe { tmdb.searchManualCandidates(request) } }
@@ -53,6 +65,9 @@ class CompositeMetadataFetcher(
 
     override suspend fun fetchCandidate(request: CoverRequest, candidate: MetadataCandidate): MediaMetadata? =
         withContext(Dispatchers.IO) {
+            candidate.tpdb?.takeIf { request.adult && it.key == request.cacheKey }?.let {
+                return@withContext it.copy(pinned = true)
+            }
             coroutineScope {
                 val doubanDeferred = async {
                     candidate.doubanId?.let { id -> safe { douban.fetchManualCandidate(request, id) } }
@@ -72,7 +87,8 @@ class CompositeMetadataFetcher(
         }
 
     override suspend fun fetchAdditionalReviews(meta: MediaMetadata, request: CoverRequest?): ReviewFetchResult? =
-        douban.fetchAdditionalReviews(meta, request)
+        if (meta.usesTmdbReviews || request?.adult == true) tmdb.reviews(meta, request, 1)
+        else douban.fetchAdditionalReviews(meta, request)
 
     /** 增量抓取下一页影评，供瀑布流浏览到末尾时追加。 */
     override suspend fun fetchMoreReviews(
@@ -80,7 +96,9 @@ class CompositeMetadataFetcher(
         request: CoverRequest?,
         doubanStart: Int,
         maoyanOffset: Int,
-    ): ReviewFetchResult? = douban.fetchMoreReviews(meta, request, doubanStart, maoyanOffset)
+    ): ReviewFetchResult? =
+        if (meta.usesTmdbReviews || request?.adult == true) tmdb.reviews(meta, request, meta.tmdbReviewPage + 1)
+        else douban.fetchMoreReviews(meta, request, doubanStart, maoyanOffset)
 
     private suspend fun <T> safe(block: suspend () -> T?): T? = try {
         block()

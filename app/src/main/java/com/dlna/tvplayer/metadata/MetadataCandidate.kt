@@ -16,6 +16,7 @@ data class MetadataCandidate(
     val tmdbId: Int? = null,
     val tmdbType: String? = null,
     internal val rank: Double = 0.0,
+    internal val tpdb: MediaMetadata? = null,
 ) {
     val key: String
         get() = when {

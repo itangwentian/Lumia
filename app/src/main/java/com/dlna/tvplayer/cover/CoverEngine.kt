@@ -5,6 +5,8 @@ import android.util.Log
 import com.dlna.tvplayer.dlna.LanHttpClient
 import com.dlna.tvplayer.dlna.LanHttpPolicy
 import com.dlna.tvplayer.metadata.MediaMetadataRepository
+import com.dlna.tvplayer.metadata.ThePornDb
+import com.dlna.tvplayer.metadata.VideoFingerprint
 import com.dlna.tvplayer.ui.home.CoverQuery
 import com.dlna.tvplayer.ui.home.OnlineCoverFetcher
 import kotlinx.coroutines.CancellationException
@@ -78,24 +80,39 @@ class CoverEngine(
     }
 
     /** 自动获取（后台）：命中已保存封面立即返回；失败后 30 分钟内不自动重试。 */
-    suspend fun requestAuto(target: CoverTarget, priority: Long = 0L): CoverOutcome? {
+    suspend fun requestAuto(target: CoverTarget, priority: Long = 0L, metadataFetchedAt: Long = 0L): CoverOutcome? {
         val key = target.mediaKey
         val saved = withContext(Dispatchers.IO) { store.readValid(key) }
         if (saved != null) return CoverOutcome.Success(key, saved.first, 0L, 0L)
-        if (!store.canAutoRetry(key)) return null
+        // 新封面地址取得前的失败记录不应阻止这次下载。
+        if (!store.canAutoRetry(key)) {
+            val failure = store.failure(key)
+            val changedSource = target.identity.isAdult &&
+                failure?.lastReason?.startsWith(ADULT_FAILURE_PREFIX) == false
+            if (!changedSource && metadataFetchedAt <= (failure?.failedAt ?: 0L)) return null
+        }
         return submit(target, manual = false, priority = priority).await()
     }
 
     /** 非阻塞自动请求入口：由引擎 scope 托管，不阻塞界面线程。 */
-    fun enqueueAuto(target: CoverTarget, priority: Long = 0L) {
+    fun enqueueAuto(target: CoverTarget, priority: Long = 0L, metadataFetchedAt: Long = 0L) {
         scope.launch {
-            runCatching { requestAuto(target, priority) }
+            runCatching { requestAuto(target, priority, metadataFetchedAt) }
         }
     }
 
     /** 用户主动「更新封面」：跳过缓存命中判断，保留旧图直到新图提交成功；可立即重试。 */
     suspend fun updateCover(target: CoverTarget): CoverOutcome {
         val deferred = submit(target, manual = true, priority = MANUAL_PRIORITY)
+        return deferred.await()
+    }
+
+    /**
+     * ADULT 截帧保底视频手动更新失败后的兜底：跳过在线来源与内嵌图，
+     * 强制按手动采样策略避开当前封面，用不同的关键帧重新截取封面。
+     */
+    suspend fun recaptureFrameCover(target: CoverTarget): CoverOutcome {
+        val deferred = submit(target, manual = true, priority = MANUAL_PRIORITY, frameOnly = true)
         return deferred.await()
     }
 
@@ -111,7 +128,12 @@ class CoverEngine(
         mediaKey in pendingByKey || mediaKey in runningByKey
     }
 
-    private fun submit(target: CoverTarget, manual: Boolean, priority: Long): CompletableDeferred<CoverOutcome> {
+    private fun submit(
+        target: CoverTarget,
+        manual: Boolean,
+        priority: Long,
+        frameOnly: Boolean = false,
+    ): CompletableDeferred<CoverOutcome> {
         val key = target.mediaKey
         synchronized(lock) {
             val pending = pendingByKey[key]
@@ -121,7 +143,9 @@ class CoverEngine(
                     // 自动请求重复进入：仅提升优先级
                     if (priority > pending.priority) {
                         queue.remove(pending)
-                        val promoted = PendingTask(target, false, priority, pending.sequence, pending.deferred)
+                        val promoted = PendingTask(
+                            target, false, priority, pending.sequence, pending.deferred, pending.frameOnly,
+                        )
                         pendingByKey[key] = promoted
                         queue.add(promoted)
                         signal.trySend(Unit)
@@ -146,6 +170,7 @@ class CoverEngine(
                 manual = manual,
                 priority = if (manual) MANUAL_PRIORITY else priority,
                 sequence = sequence.getAndIncrement(),
+                frameOnly = frameOnly,
             )
             queue.add(task)
             pendingByKey[key] = task
@@ -227,6 +252,7 @@ class CoverEngine(
                             priority = task.priority,
                             sequence = sequence.getAndIncrement(),
                             deferred = task.deferred,
+                            frameOnly = task.frameOnly,
                         )
                         queue.add(again)
                         pendingByKey[key] = again
@@ -239,7 +265,8 @@ class CoverEngine(
             }
 
             is PipelineOutcome.Failed -> {
-                runCatching { store.markFailure(key, result.reason) }
+                val reason = if (task.target.identity.isAdult) ADULT_FAILURE_PREFIX + result.reason else result.reason
+                runCatching { store.markFailure(key, reason) }
                 task.deferred.complete(
                     CoverOutcome.Failure(key, result.reason, result.hadPrevious, result.totalMs),
                 )
@@ -257,6 +284,7 @@ class CoverEngine(
         val target = task.target
         val key = target.mediaKey
         val manual = task.manual
+        val frameOnly = task.frameOnly
         val attempts = ArrayList<CoverAttemptLog>()
         var totalBytes = 0L
 
@@ -269,20 +297,23 @@ class CoverEngine(
             val expectedVersion = previous?.first?.version ?: withContext(Dispatchers.IO) { store.version(key) }
             val hadPrevious = previous != null
             val previousSignature = if (manual && previous != null) {
-                CoverImageCodec.signatureOf(previous.second)
+                // 截帧封面优先使用整帧签名：主图已是竖版裁切，直接对主图算签名无法识别同一关键帧。
+                previous.first.frameSignature ?: CoverImageCodec.signatureOf(previous.second)
             } else {
                 null
             }
             val previousSampleMs = previous?.first?.samplePositionMs
             val job = coroutineContext[Job]
             val cancellationCheck = { job?.isActive == false || isPlaybackActive() }
-            val request = CoverQuery.fromTitle(target.title, target.identity.durationMs)
+            val request = CoverQuery.fromTitle(target.title, target.identity.durationMs, target.identity.isAdult)
 
             suspend fun commit(
                 processed: ProcessedCover,
                 source: CoverSource,
                 samplePositionMs: Long?,
                 stageLogs: List<CoverAttemptLog>,
+                landscape: ProcessedCover? = null,
+                frameSignature: Long? = null,
             ): PipelineOutcome {
                 val record = withContext(Dispatchers.IO) {
                     store.save(
@@ -294,6 +325,8 @@ class CoverEngine(
                         height = processed.height,
                         samplePositionMs = samplePositionMs,
                         identity = target.identity,
+                        landscapeBytes = landscape?.bytes,
+                        frameSignature = frameSignature,
                     )
                 }
                 if (record == null) {
@@ -340,7 +373,7 @@ class CoverEngine(
             }
 
             // 用户手动固定的候选：直接使用该候选的封面，不回退 DLNA/多站检索，避免固定后又被换回错误封面。
-            val pinnedMeta = if (request == null) {
+            val pinnedMeta = if (frameOnly || request == null) {
                 null
             } else {
                 try {
@@ -364,13 +397,16 @@ class CoverEngine(
 
             // 阶段 1：DLNA albumArtURI
             val lanHeaders = mapOf("User-Agent" to COVER_USER_AGENT, "Accept" to "image/*,*/*;q=0.8")
-            tryRemoteImage(CoverSource.DLNA_ALBUM_ART, target.albumArtUrl, true, lanHeaders)?.let { return it }
+            if (!frameOnly && !target.identity.isAdult) {
+                tryRemoteImage(CoverSource.DLNA_ALBUM_ART, target.albumArtUrl, true, lanHeaders)?.let { return it }
+            }
 
             // 阶段 2：在线影视海报（仅发送片名/年份/时长等影视信息）
-            if (request != null) {
+            if (!frameOnly && request != null) {
                 val onlineStart = clock()
                 val meta = try {
-                    metadataRepository.getOrFetch(request)
+                    if (request.fingerprintOnly) metadataRepository.peek(request)
+                    else metadataRepository.getOrFetch(request)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Throwable) {
@@ -384,7 +420,32 @@ class CoverEngine(
                     }
                 }
                 // 元数据未提供可用封面时回退多站检索
-                if (onlineStart > 0 && !isPlaybackOrCancelled(cancellationCheck)) {
+                if (request.adult) {
+                    if (metaUrl?.startsWith("https://thumb.theporndb.net/") == true &&
+                        meta.backdropUrl != metaUrl
+                    ) {
+                        tryRemoteImage(CoverSource.ONLINE_METADATA, meta.backdropUrl, false, onlineHeaders())
+                            ?.let { return it }
+                    }
+                    val size = target.identity.sizeBytes
+                    val url = target.resourceUrl
+                    if (size != null && !url.isNullOrBlank() && !cancellationCheck()) {
+                        val matched = try {
+                            val hash = withContext(Dispatchers.IO) { VideoFingerprint.fromDlna(url, size) }
+                            if (hash != null && !cancellationCheck()) ThePornDb.byFingerprint(hash, clock()) else null
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (matched != null) {
+                            metadataRepository.saveFingerprintMatch(request, matched)
+                            tryRemoteImage(CoverSource.ONLINE_METADATA, matched.coverUrl, false, onlineHeaders())
+                                ?.let { return it }
+                        }
+                    }
+                }
+                if (!request.adult && onlineStart > 0 && !isPlaybackOrCancelled(cancellationCheck)) {
                     val searchStart = clock()
                     val accept: (ByteArray) -> Boolean = { bytes -> CoverImageCodec.validateCover(bytes).acceptable }
                     val bytes = try {
@@ -415,12 +476,14 @@ class CoverEngine(
                         )
                     }
                 }
-            } else {
+            } else if (!frameOnly) {
                 attempts += CoverAttemptLog(key, "ONLINE", 0, 0, false, "no_query")
             }
 
             // 阶段 2.5：DLNA 缩略图（部分服务器会返回下载站 Logo、片头截图等占位图，故放在在线海报之后）
-            if (!target.thumbnailUrl.isNullOrBlank() && target.thumbnailUrl != target.albumArtUrl) {
+            if (!frameOnly && !target.identity.isAdult && !target.thumbnailUrl.isNullOrBlank() &&
+                target.thumbnailUrl != target.albumArtUrl
+            ) {
                 tryRemoteImage(CoverSource.DLNA_THUMBNAIL, target.thumbnailUrl, true, lanHeaders)?.let { return it }
             }
 
@@ -439,46 +502,49 @@ class CoverEngine(
             if (isPlaybackActive()) return PipelineOutcome.PlaybackPaused(clock() - startedAt)
 
             // 阶段 3：内嵌封面
-            val embeddedStart = clock()
-            val embeddedBudget = FrameBudget(
-                deadlineAtMs = clock() + EMBEDDED_BUDGET_MS,
-                byteLimit = EMBEDDED_BYTE_LIMIT,
-                isCancelled = cancellationCheck,
-            )
-            val embedded = frameExtractor.extractEmbeddedPicture(videoUrl, embeddedBudget)
-            totalBytes += embeddedBudget.bytesRead()
-            when (embedded) {
-                is EmbeddedResult.Found -> {
-                    val processed = CoverImageCodec.process(embedded.bytes)
-                    if (processed != null) {
+            if (!frameOnly) {
+                val embeddedStart = clock()
+                val embeddedBudget = FrameBudget(
+                    deadlineAtMs = clock() + EMBEDDED_BUDGET_MS,
+                    byteLimit = EMBEDDED_BYTE_LIMIT,
+                    isCancelled = cancellationCheck,
+                )
+                val embedded = if (target.identity.isAdult) EmbeddedResult.Missing("skip_untrusted_art")
+                    else frameExtractor.extractEmbeddedPicture(videoUrl, embeddedBudget)
+                totalBytes += embeddedBudget.bytesRead()
+                when (embedded) {
+                    is EmbeddedResult.Found -> {
+                        val processed = CoverImageCodec.process(embedded.bytes)
+                        if (processed != null) {
+                            attempts += CoverAttemptLog(
+                                key, CoverSource.EMBEDDED.name, clock() - embeddedStart,
+                                embeddedBudget.bytesRead(), true, null,
+                            )
+                            return commit(processed, CoverSource.EMBEDDED, null, attempts.toList())
+                        }
                         attempts += CoverAttemptLog(
                             key, CoverSource.EMBEDDED.name, clock() - embeddedStart,
-                            embeddedBudget.bytesRead(), true, null,
+                            embeddedBudget.bytesRead(), false, "invalid_image",
                         )
-                        return commit(processed, CoverSource.EMBEDDED, null, attempts.toList())
                     }
-                    attempts += CoverAttemptLog(
-                        key, CoverSource.EMBEDDED.name, clock() - embeddedStart,
-                        embeddedBudget.bytesRead(), false, "invalid_image",
-                    )
-                }
 
-                EmbeddedResult.Cancelled -> {
-                    attempts += CoverAttemptLog(
-                        key, CoverSource.EMBEDDED.name, clock() - embeddedStart,
-                        embeddedBudget.bytesRead(), false, "cancelled",
-                    )
-                    if (!isPlaybackOrCancelled(cancellationCheck)) {
-                        return PipelineOutcome.PlaybackPaused(clock() - startedAt)
+                    EmbeddedResult.Cancelled -> {
+                        attempts += CoverAttemptLog(
+                            key, CoverSource.EMBEDDED.name, clock() - embeddedStart,
+                            embeddedBudget.bytesRead(), false, "cancelled",
+                        )
+                        if (!isPlaybackOrCancelled(cancellationCheck)) {
+                            return PipelineOutcome.PlaybackPaused(clock() - startedAt)
+                        }
+                        return PipelineOutcome.Superseded(clock() - startedAt)
                     }
-                    return PipelineOutcome.Superseded(clock() - startedAt)
-                }
 
-                is EmbeddedResult.Missing -> {
-                    attempts += CoverAttemptLog(
-                        key, CoverSource.EMBEDDED.name, clock() - embeddedStart,
-                        embeddedBudget.bytesRead(), false, embedded.reason,
-                    )
+                    is EmbeddedResult.Missing -> {
+                        attempts += CoverAttemptLog(
+                            key, CoverSource.EMBEDDED.name, clock() - embeddedStart,
+                            embeddedBudget.bytesRead(), false, embedded.reason,
+                        )
+                    }
                 }
             }
 
@@ -503,7 +569,8 @@ class CoverEngine(
             totalBytes += frameBudget.bytesRead()
             return when (frames) {
                 is FrameExtractionResult.Best -> {
-                    val processed = CoverImageCodec.process(frames.bytes)
+                    // 截帧同时生成竖版（首页封面）与横版（详情页海报）两个版本。
+                    val processed = CoverImageCodec.processFrame(frames.bytes)
                     if (processed == null) {
                         attempts += CoverAttemptLog(
                             key, CoverSource.VIDEO_FRAME.name, clock() - frameStart,
@@ -515,7 +582,14 @@ class CoverEngine(
                             key, CoverSource.VIDEO_FRAME.name, clock() - frameStart,
                             frames.bytesRead, true, null,
                         )
-                        commit(processed, CoverSource.VIDEO_FRAME, frames.samplePositionMs, attempts.toList())
+                        commit(
+                            processed = processed.portrait,
+                            source = CoverSource.VIDEO_FRAME,
+                            samplePositionMs = frames.samplePositionMs,
+                            stageLogs = attempts.toList(),
+                            landscape = processed.landscape,
+                            frameSignature = processed.portrait.signature,
+                        )
                     }
                 }
 
@@ -603,6 +677,7 @@ class CoverEngine(
         val priority: Long,
         val sequence: Long,
         val deferred: CompletableDeferred<CoverOutcome> = CompletableDeferred(),
+        val frameOnly: Boolean = false,
     )
 
     private class RunningTask(val task: PendingTask) {
@@ -632,6 +707,7 @@ class CoverEngine(
     }
 
     companion object {
+        private const val ADULT_FAILURE_PREFIX = "adult-frame-v2:"
         const val MANUAL_PRIORITY = Long.MAX_VALUE / 2
         private const val IDLE_WAIT_MS = 250L
         private const val EMBEDDED_BUDGET_MS = 6_000L

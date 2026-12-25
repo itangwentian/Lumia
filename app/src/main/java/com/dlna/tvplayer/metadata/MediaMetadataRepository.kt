@@ -31,6 +31,16 @@ class MediaMetadataRepository(
     private val memory = ConcurrentHashMap<String, MediaMetadata>()
     private val locks = ConcurrentHashMap<String, Mutex>()
 
+    internal suspend fun saveFingerprintMatch(request: CoverRequest, match: MediaMetadata) {
+        require(request.adult)
+        locks.getOrPut(request.cacheKey) { Mutex() }.withLock {
+            if (peek(request)?.pinned == true) return@withLock
+            val value = match.copy(key = request.cacheKey, aliases = (match.aliases + request.title).distinct())
+            cache.writeMeta(value)
+            memory[request.cacheKey] = value
+        }
+    }
+
     /** 同步读取本地缓存（内存优先，其次磁盘），不发起网络请求；用于点击时判断是否进入介绍页。 */
     fun peek(key: String): MediaMetadata? {
         if (key.isBlank()) return null
@@ -118,18 +128,21 @@ class MediaMetadataRepository(
      * 成功后将合并结果写回缓存；抓取失败返回 null，保留原有影评。
      */
     suspend fun refreshReviewsIfStale(request: CoverRequest?, meta: MediaMetadata): MediaMetadata? {
-        if (!meta.found || meta.reviewsRevision >= MediaMetadata.REVIEWS_REVISION) return null
+        if (!meta.needsReviews) return null
         val mutex = locks.getOrPut(meta.key) { Mutex() }
         return mutex.withLock {
             val current = memory[meta.key] ?: cache.readMeta(meta.key) ?: meta
-            if (!current.found || current.reviewsRevision >= MediaMetadata.REVIEWS_REVISION) {
+            if (!current.needsReviews) {
                 return@withLock null
             }
             val result = attempt { fetcher.fetchAdditionalReviews(current, request) }
                 ?: return@withLock null
             val updated = current.copy(
                 reviews = result.reviews,
-                reviewsRevision = MediaMetadata.REVIEWS_REVISION,
+                reviewsRevision = current.requiredReviewsRevision,
+                tmdbId = result.tmdbId ?: current.tmdbId,
+                tmdbType = result.tmdbType ?: current.tmdbType,
+                tmdbReviewPage = result.tmdbPage,
                 doubanReviewCursor = result.doubanCursor,
                 doubanReviewsExhausted = result.doubanExhausted,
                 maoyanId = result.maoyanId,
@@ -149,6 +162,7 @@ class MediaMetadataRepository(
      * 避免重复请求；请求失败返回 null。
      */
     suspend fun loadMoreReviews(request: CoverRequest?, meta: MediaMetadata): MediaMetadata? {
+        if (meta.usesTmdbReviews && meta.needsReviews) return refreshReviewsIfStale(request, meta)
         if (!meta.found || meta.reviewsExhausted) return null
         val mutex = locks.getOrPut(meta.key) { Mutex() }
         return mutex.withLock {
@@ -165,6 +179,9 @@ class MediaMetadataRepository(
             val noProgress = result.reviews.isNotEmpty() && merged.size == current.reviews.size
             val updated = current.copy(
                 reviews = merged,
+                tmdbId = result.tmdbId ?: current.tmdbId,
+                tmdbType = result.tmdbType ?: current.tmdbType,
+                tmdbReviewPage = result.tmdbPage,
                 doubanReviewCursor = result.doubanCursor,
                 doubanReviewsExhausted = result.doubanExhausted,
                 maoyanId = result.maoyanId ?: current.maoyanId,

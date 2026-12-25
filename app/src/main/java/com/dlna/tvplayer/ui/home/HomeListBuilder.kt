@@ -3,6 +3,7 @@ package com.dlna.tvplayer.ui.home
 import com.dlna.tvplayer.data.AdultDirectory
 import com.dlna.tvplayer.data.ContinueItem
 import com.dlna.tvplayer.data.FileNameOrder
+import com.dlna.tvplayer.data.MediaStore
 import com.dlna.tvplayer.data.PlaylistDirectoryPolicy
 import com.dlna.tvplayer.data.StoredMedia
 import com.dlna.tvplayer.data.WatchStore
@@ -83,7 +84,15 @@ object HomeListBuilder {
         val groups = directoryGroups(state)
 
         // 成人隐藏目录下的影片无论是否解锁都不进入继续观看横排。
-        val continueItems = state.continueWatching.filterNot { isInHiddenDirectory(state, it.media) }
+        // 同一文件可能同时存在于聚合索引目录（如 All Video）与 ADULT 目录，观看记录的代表行可能落在
+        // 聚合目录上导致单看该行判不出隐藏，因此按资源地址关联首页展示的其他副本一并判定。
+        val hiddenResourceUrls = state.allVideos
+            .filter { isInHiddenDirectory(state, it) }
+            .mapNotNullTo(HashSet()) { it.resourceUrl?.takeIf(String::isNotBlank) }
+        val continueItems = state.continueWatching.filterNot { item ->
+            isInHiddenDirectory(state, item.media) ||
+                item.media.resourceUrl?.takeIf(String::isNotBlank)?.let { it in hiddenResourceUrls } == true
+        }
         if (continueItems.isNotEmpty()) {
             items += HomeListItem.Header("header-continue", "继续观看")
             val latestFirst = dedupeContinue(continueItems)
@@ -100,13 +109,8 @@ object HomeListBuilder {
             .forEach { group ->
                 items += HomeListItem.Header(group.key, group.title, hidden = group.hidden)
                 items += group.videos.map {
-                    // 冷启动元数据版本为空时无需解析全部片名；首屏先出卡片，后台回填会预热片名缓存，
-                    // 后续元数据补丁按需懒建索引即可命中缓存。
-                    val request = if (state.metaVersions.isEmpty()) {
-                        null
-                    } else {
-                        CoverQuery.fromTitle(it.title, it.durationMs)
-                    }
+                    // 在后台装配阶段生成索引键，首个补丁不再在主线程遍历解析全库。
+                    val request = CoverQuery.fromTitle(it.title, it.durationMs, group.hidden)
                     HomeListItem.Poster(
                         media = it,
                         refreshToken = metaVersion(state, request),
@@ -145,7 +149,7 @@ object HomeListBuilder {
     }
 
     /** 某个影片所属目录或其任一级上级目录命中隐藏分组名。 */
-    private fun isInHiddenDirectory(state: HomeUiState, media: StoredMedia): Boolean =
+    fun isInHiddenDirectory(state: HomeUiState, media: StoredMedia): Boolean =
         isHiddenDirectoryKey(state.directoryTitles, state.directoryParents, directoryKey(media.deviceId, media.parentId))
 
     private fun isHiddenDirectoryKey(
@@ -238,6 +242,53 @@ object HomeListBuilder {
                 hidden = isHiddenDirectoryKey(state.directoryTitles, state.directoryParents, key),
             )
         }.sortedBy { it.hidden }
+    }
+
+    /**
+     * 当前影片所在分组的可播放影片列表，分组规则与首页完全一致（含小分组向上合并与隐藏分组），
+     * 组内按文件名自然升序。当前影片行可能来自聚合索引目录等未在首页展示的副本，
+     * 此时按资源地址定位所属分组，并把组内对应的展示行替换回当前行；找不到所属分组时仅返回当前影片。
+     */
+    fun groupVideosOf(
+        allVideos: List<StoredMedia>,
+        directoryTitles: Map<String, String>,
+        directoryParents: Map<String, String>,
+        current: StoredMedia,
+    ): List<StoredMedia> {
+        val groups = directoryGroups(
+            HomeUiState(
+                allVideos = allVideos,
+                directoryTitles = directoryTitles,
+                directoryParents = directoryParents,
+            ),
+        )
+        val resourceUrl = current.resourceUrl?.takeIf { it.isNotBlank() }
+        val group = groups.firstOrNull { group ->
+            group.videos.any { it.id == current.id || (resourceUrl != null && it.resourceUrl == resourceUrl) }
+        } ?: return listOf(current)
+        return group.videos.map { video ->
+            if (video.id == current.id || (resourceUrl != null && video.resourceUrl == resourceUrl)) {
+                current
+            } else {
+                video
+            }
+        }
+    }
+
+    /** 从媒体库读取当前影片所属分组的可播放影片列表。 */
+    fun groupVideosOf(mediaStore: MediaStore, mediaId: Long): List<StoredMedia> {
+        val media = mediaStore.byId(mediaId) ?: return emptyList()
+        return groupVideosOf(mediaStore, media)
+    }
+
+    fun groupVideosOf(mediaStore: MediaStore, current: StoredMedia): List<StoredMedia> {
+        val (titles, parents) = mediaStore.directoryMaps(current.deviceId)
+        return groupVideosOf(
+            allVideos = mediaStore.videos(current.deviceId),
+            directoryTitles = titles,
+            directoryParents = parents,
+            current = current,
+        )
     }
 
     /**

@@ -17,6 +17,8 @@ val localProperties = Properties().apply {
 }
 val defaultOpenSubtitlesApiKey = localProperties.getProperty("OPENSUBTITLES_API_KEY", "")
 // 发布环境优先使用环境变量注入，其次 local.properties；二者均为空时自动降级国内来源，不在界面提示配置。
+val tpdbApiKey = System.getenv("TPDB_API_KEY")?.takeIf { it.isNotBlank() }
+    ?: localProperties.getProperty("TPDB_API_KEY", "")
 val tmdbApiKey = System.getenv("TMDB_API_KEY")?.takeIf { it.isNotBlank() }
     ?: localProperties.getProperty("TMDB_API_KEY", "")
 val tmdbReadAccessToken = System.getenv("TMDB_READ_ACCESS_TOKEN")?.takeIf { it.isNotBlank() }
@@ -48,6 +50,7 @@ android {
             "\"${defaultOpenSubtitlesApiKey.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
         )
         buildConfigField("String", "TMDB_API_KEY", "\"${escapedBuildConfig(tmdbApiKey)}\"")
+        buildConfigField("String", "TPDB_API_KEY", "\"${escapedBuildConfig(tpdbApiKey)}\"")
         buildConfigField("String", "TMDB_READ_ACCESS_TOKEN", "\"${escapedBuildConfig(tmdbReadAccessToken)}\"")
     }
 

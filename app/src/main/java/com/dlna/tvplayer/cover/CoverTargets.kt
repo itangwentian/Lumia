@@ -7,6 +7,9 @@ import com.dlna.tvplayer.data.directoryKey
  * 媒体库条目 → 封面身份/目标。首页、详情页与播放列表共用，保证同一影片解析出相同 mediaKey。
  * 身份仅使用服务器 UDN + ObjectID 及目录路径/文件名/大小/时长，不使用 IP 或带签名的资源 URL。
  */
+internal val CoverIdentity.isAdult: Boolean
+    get() = dirPath?.split('/')?.any(com.dlna.tvplayer.data.AdultDirectory::isAdultTitle) == true
+
 object CoverTargets {
 
     private const val ROOT_PARENT_ID = "0"
@@ -43,14 +46,15 @@ object CoverTargets {
         val cacheKey = directoryKey(media.deviceId, parentId)
         if (dirPathCache != null && cacheKey in dirPathCache) return dirPathCache[cacheKey]
         val segments = ArrayList<String>()
-        var current: String? = parentId
+        // directoryMaps 的键和值都已包含设备 ID，只对初始 parentId 拼接一次。
+        val rootKey = directoryKey(media.deviceId, ROOT_PARENT_ID)
+        var current: String? = cacheKey
         val visited = HashSet<String>()
         var result: String? = null
-        while (!current.isNullOrBlank() && current != ROOT_PARENT_ID && visited.add(current)) {
-            val key = directoryKey(media.deviceId, current)
-            val title = directoryTitles[key]?.trim()?.takeIf { it.isNotEmpty() } ?: break
+        while (current != null && current != rootKey && visited.add(current)) {
+            val title = directoryTitles[current]?.trim()?.takeIf { it.isNotEmpty() } ?: break
             segments += title
-            current = directoryParents[key]?.trim()?.takeIf { it.isNotEmpty() }
+            current = directoryParents[current]
         }
         if (segments.isNotEmpty()) {
             result = "/" + segments.asReversed().joinToString("/")

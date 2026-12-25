@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
  */
 class MediaTitleResolver(private val repository: MediaMetadataRepository?) {
 
+    private val titleDispatcher = Dispatchers.IO.limitedParallelism(2)
     private val localCache = boundedCache()
     private val resolvedCache = boundedCache()
 
@@ -29,14 +30,10 @@ class MediaTitleResolver(private val repository: MediaMetadataRepository?) {
         rawTitle: String,
         durationMs: Long? = null,
         refreshToken: Int = 0,
+        adult: Boolean = false,
     ): MediaTitleUi.Display? {
-        val key = cacheKey(rawTitle, durationMs, refreshToken)
-        synchronized(resolvedCache) { resolvedCache[key] }?.let { return it }
-        val request = CoverQuery.fromTitle(rawTitle, durationMs) ?: return local(rawTitle)
-        val meta = repository?.peekMemory(request) ?: return null
-        val display = MediaTitleUi.crossDisplay(rawTitle, meta.takeIf { it.found }?.title)
-        putResolved(key, display)
-        return display
+        val key = cacheKey(rawTitle, durationMs, refreshToken, adult)
+        return synchronized(resolvedCache) { resolvedCache[key] }
     }
 
     /** 仅读本地缓存（内存或磁盘），不发起网络请求；供列表绑定在内存未命中时异步补全。 */
@@ -44,19 +41,19 @@ class MediaTitleResolver(private val repository: MediaMetadataRepository?) {
         rawTitle: String,
         durationMs: Long? = null,
         refreshToken: Int = 0,
+        adult: Boolean = false,
     ): MediaTitleUi.Display {
-        val key = cacheKey(rawTitle, durationMs, refreshToken)
+        val key = cacheKey(rawTitle, durationMs, refreshToken, adult)
         synchronized(resolvedCache) { resolvedCache[key] }?.let { return it }
-        val fallback = local(rawTitle)
-        return withContext(Dispatchers.IO) {
-            val request = CoverQuery.fromTitle(rawTitle, durationMs)
+        return withContext(titleDispatcher) {
+            val request = CoverQuery.fromTitle(rawTitle, durationMs, adult)
             val meta = if (request != null) {
                 runCatching { repository?.peek(request) }.getOrNull()
             } else {
                 null
             }
-            val display = if (request == null) fallback else {
-                MediaTitleUi.crossDisplay(rawTitle, meta?.takeIf { it.found }?.title)
+            val display = if (meta?.found != true) local(rawTitle) else {
+                MediaTitleUi.crossDisplay(rawTitle, meta.title)
             }
             // 缓存未命中/无元数据的结果也缓存，避免滚动时对同一片名反复读盘。
             putResolved(key, display)
@@ -73,8 +70,9 @@ class MediaTitleResolver(private val repository: MediaMetadataRepository?) {
         allowFetch: Boolean = false,
         durationMs: Long? = null,
         refreshToken: Int = 0,
+        adult: Boolean = false,
     ): MediaTitleUi.Display = withContext(Dispatchers.IO) {
-        val request = CoverQuery.fromTitle(rawTitle, durationMs)
+        val request = CoverQuery.fromTitle(rawTitle, durationMs, adult)
             ?: return@withContext MediaTitleUi.crossDisplay(rawTitle)
         val meta = if (allowFetch) {
             repository?.getOrFetch(request)
@@ -83,7 +81,7 @@ class MediaTitleResolver(private val repository: MediaMetadataRepository?) {
         }
         val onlineTitle = meta?.takeIf { it.found }?.title
         MediaTitleUi.crossDisplay(rawTitle, onlineTitle).also {
-            putResolved(cacheKey(rawTitle, durationMs, refreshToken), it)
+            putResolved(cacheKey(rawTitle, durationMs, refreshToken, adult), it)
         }
     }
 
@@ -91,8 +89,8 @@ class MediaTitleResolver(private val repository: MediaMetadataRepository?) {
         synchronized(resolvedCache) { resolvedCache[key] = display }
     }
 
-    private fun cacheKey(rawTitle: String, durationMs: Long?, refreshToken: Int): String =
-        "$refreshToken\u0000${durationMs ?: -1L}\u0000$rawTitle"
+    private fun cacheKey(rawTitle: String, durationMs: Long?, refreshToken: Int, adult: Boolean): String =
+        "$adult:$refreshToken\u0000${durationMs ?: -1L}\u0000$rawTitle"
 
     private fun boundedCache(): LinkedHashMap<String, MediaTitleUi.Display> =
         object : LinkedHashMap<String, MediaTitleUi.Display>(64, 0.75f, true) {

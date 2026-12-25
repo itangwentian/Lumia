@@ -48,6 +48,7 @@ data class StoredMedia(
     val childCount: Int? = null,
     val thumbnailUrl: String? = null,
     val declaredSubtitles: List<com.dlna.tvplayer.dlna.DidlDeclaredSubtitle> = emptyList(),
+    val originalDlnaTitle: String? = null,
 )
 
 /** 设备最近一次成功同步的缓存状态。 */
@@ -161,7 +162,10 @@ data class DirectoryDiff(
 /** 待删除的失效条目：限定原父目录，避免误删本次同步中已移动到新目录的同一条目。 */
 data class RemovedMedia(val parentId: String, val objectId: String)
 
-class MediaStore(private val db: SQLiteDatabase) {
+class MediaStore(
+    private val db: SQLiteDatabase,
+    private val displayName: (StoredMedia) -> StoredMedia = { it },
+) {
 
     /**
      * 写入一个目录的完整结果：与缓存逐条比对，只插入新增、更新变化项，未变化项不改写。
@@ -345,92 +349,6 @@ class MediaStore(private val db: SQLiteDatabase) {
         arrayOf(deviceId.toString(), parentId),
         "is_container DESC, date DESC, title ASC",
     )
-
-    /**
-     * 同一真实目录下其他可播放视频（排除当前影片），排序与首页同目录分组一致。
-     * 媒体库同时存在聚合索引目录（如 All Video/Recently Added）时，当前播放行可能来自聚合目录，
-     * 先按相同资源地址定位其所属真实目录，再只返回该目录内的视频。
-     */
-    fun sameDirectoryVideos(mediaId: Long): List<StoredMedia> {
-        val current = byId(mediaId) ?: return emptyList()
-        val resourceUrl = current.resourceUrl?.takeIf { it.isNotBlank() }
-        val duplicates = if (resourceUrl != null) {
-            query(
-                "device_id = ? AND is_container = 0 AND resource_url = ?",
-                arrayOf(current.deviceId.toString(), resourceUrl),
-                null,
-            )
-        } else {
-            emptyList()
-        }
-        val parentId = PlaylistDirectoryPolicy.resolveRealParentId(
-            deviceId = current.deviceId,
-            candidates = duplicates + current,
-            titles = directoryTitles(current.deviceId),
-            parents = directoryParents(current.deviceId),
-        ) ?: return emptyList()
-        return query(
-            "device_id = ? AND parent_id = ? AND is_container = 0 " +
-                "AND resource_url IS NOT NULL AND resource_url != '' AND id != ?",
-            arrayOf(current.deviceId.toString(), parentId, current.id.toString()),
-            null,
-        )
-            .filter { resourceUrl == null || it.resourceUrl != resourceUrl }
-            .sortedWith(FileNameOrder.comparatorOf { it.title })
-    }
-
-    /**
-     * 同真实目录下全部可播放视频（包含当前影片），排序与首页同目录分组一致。
-     * 当前行来自聚合索引目录时按相同资源地址定位真实目录，并把当前行替换到对应位置；
-     * 同一资源地址只保留一条。找不到真实目录时仅返回当前影片。
-     */
-    fun sameDirectoryPlaylist(mediaId: Long): List<StoredMedia> {
-        val current = byId(mediaId) ?: return emptyList()
-        val resourceUrl = current.resourceUrl?.takeIf { it.isNotBlank() }
-        val duplicates = if (resourceUrl != null) {
-            query(
-                "device_id = ? AND is_container = 0 AND resource_url = ?",
-                arrayOf(current.deviceId.toString(), resourceUrl),
-                null,
-            )
-        } else {
-            emptyList()
-        }
-        val parentId = PlaylistDirectoryPolicy.resolveRealParentId(
-            deviceId = current.deviceId,
-            candidates = duplicates + current,
-            titles = directoryTitles(current.deviceId),
-            parents = directoryParents(current.deviceId),
-        ) ?: return listOf(current)
-        val siblings = query(
-            "device_id = ? AND parent_id = ? AND is_container = 0 " +
-                "AND resource_url IS NOT NULL AND resource_url != ''",
-            arrayOf(current.deviceId.toString(), parentId),
-            null,
-        )
-        val result = ArrayList<StoredMedia>(siblings.size + 1)
-        val seenUrls = HashSet<String>()
-        var placed = false
-        for (item in siblings) {
-            val url = item.resourceUrl
-            val sameAsCurrent = item.id == current.id || (resourceUrl != null && url == resourceUrl)
-            if (sameAsCurrent) {
-                if (!placed) {
-                    result += current
-                    placed = true
-                }
-                if (url != null) seenUrls += url
-                continue
-            }
-            if (url != null && !seenUrls.add(url)) continue
-            result += item
-        }
-        if (!placed) {
-            result += current
-        }
-        result.sortWith(FileNameOrder.comparatorOf { it.title })
-        return result
-    }
 
     fun videos(deviceId: Long): List<StoredMedia> = query(
         "device_id = ? AND is_container = 0",
@@ -679,7 +597,7 @@ class MediaStore(private val db: SQLiteDatabase) {
             }
         }
 
-    private fun Cursor.toMedia() = StoredMedia(
+    private fun Cursor.toMedia() = displayName(StoredMedia(
         id = getLong(0),
         deviceId = getLong(1),
         objectId = getString(2),
@@ -697,7 +615,7 @@ class MediaStore(private val db: SQLiteDatabase) {
         childCount = if (isNull(14)) null else getInt(14),
         thumbnailUrl = if (isNull(15)) null else getString(15),
         declaredSubtitles = if (isNull(16)) emptyList() else DeclaredSubtitlesCodec.decode(getString(16)),
-    )
+    ))
 
     private companion object {
         /** 分块删除，避免超出 SQLite 绑定参数上限。 */

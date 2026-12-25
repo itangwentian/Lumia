@@ -50,7 +50,8 @@ class AppContainer(context: Context) {
     private val http = LanHttpClient()
 
     val deviceStore = DeviceStore(database.writableDatabase)
-    val mediaStore = MediaStore(database.writableDatabase)
+    val adultNames = com.dlna.tvplayer.metadata.AdultNameResolver()
+    val mediaStore = MediaStore(database.writableDatabase, adultNames::display)
     val watchStore = WatchStore(database.writableDatabase)
     val subtitleStore = SubtitleStore(database.writableDatabase)
     val subtitleOffsetStore = SubtitleOffsetStore(database.writableDatabase)

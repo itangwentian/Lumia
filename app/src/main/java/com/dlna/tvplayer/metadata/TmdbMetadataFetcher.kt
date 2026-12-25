@@ -547,6 +547,11 @@ class TmdbMetadataFetcher(
     @Volatile
     private var activeBaseUrl: String? = null
 
+    internal suspend fun reviews(meta: MediaMetadata, request: CoverRequest?, page: Int): ReviewFetchResult? {
+        if (!isConfigured) return null
+        return withContext(Dispatchers.IO) { TmdbReviews.fetch(meta, request, page, ::get) }
+    }
+
     suspend fun fetch(request: CoverRequest): MediaMetadata? {
         if (!isConfigured) {
             // 未配置凭据属于能力缺失而非"无匹配"，标记为临时故障，不计入缓存清理计数。

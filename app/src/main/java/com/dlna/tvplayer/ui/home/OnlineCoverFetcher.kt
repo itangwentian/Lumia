@@ -23,6 +23,8 @@ import java.util.TimeZone
 import kotlin.math.abs
 
 /** 封面检索所需信息：清洗后的片名、别名、发行年份与媒体时长（分钟）。 */
+private val PRODUCT_CODE = Regex("[A-Z]{2,8}-[0-9]{3,6}")
+
 data class CoverRequest(
     val title: String,
     val year: Int? = null,
@@ -30,9 +32,12 @@ data class CoverRequest(
     val durationMinutes: Int? = null,
     val season: Int? = null,
     val episode: Int? = null,
+    val adult: Boolean = false,
 ) {
     /** 文件名带季/集信息时按剧集处理，检索 TMDB 时优先 /search/tv。 */
     val isSeriesRequest: Boolean get() = season != null || episode != null
+    val fingerprintOnly: Boolean get() = adult && title.startsWith(com.dlna.tvplayer.metadata.AdultNameResolver.UNKNOWN)
+    val hasProductCode: Boolean get() = adult && PRODUCT_CODE.matches(title)
 
     /**
      * 元数据与封面缓存键：片名 + 年份（剧集追加季/集）。
@@ -41,6 +46,7 @@ data class CoverRequest(
      */
     val cacheKey: String
         get() = buildString {
+            if (adult) append("adult:")
             append(title).append('#').append(year ?: "")
             if (isSeriesRequest) append("#tv").append(season ?: "").append('e').append(episode ?: "")
         }
@@ -51,6 +57,8 @@ object CoverQuery {
 
     private val LEADING_BRACKETS = Regex("^\\s*(?:\\[[^\\]]*\\]|【[^】]*】)+\\s*")
 
+    private val productCode = Regex("""(?i)(?<![a-z0-9])([a-z]{2,8})[-_ ](\d{3,6})(?!\d)""")
+
     private const val CACHE_LIMIT = 2048
 
     private class CachedRequest(val value: CoverRequest?)
@@ -58,7 +66,16 @@ object CoverQuery {
     /** 片名解析涉及 Unicode 规范化与正则，结果按原始片名+时长缓存，避免列表装配/元数据回填/刷新重复解析。 */
     private val cache = java.util.concurrent.ConcurrentHashMap<String, CachedRequest>()
 
-    fun fromTitle(raw: String?, durationMs: Long? = null): CoverRequest? {
+    fun fromTitle(raw: String?, durationMs: Long? = null, adult: Boolean = false): CoverRequest? {
+        if (adult) {
+            if (raw?.startsWith(com.dlna.tvplayer.metadata.AdultNameResolver.UNKNOWN) == true) return CoverRequest(raw, adult = true)
+            val parsed = fromTitle(raw, durationMs)
+            val code = productCode.find(raw.orEmpty())?.let {
+                "${it.groupValues[1].uppercase()}-${it.groupValues[2]}"
+            }
+            if (code != null) return CoverRequest(code, durationMinutes = parsed?.durationMinutes, adult = true)
+            return parsed?.copy(adult = true)
+        }
         val title = raw?.trim().orEmpty()
         if (title.isEmpty()) return null
         val cacheKey = "$title\u0000${durationMs ?: -1L}"

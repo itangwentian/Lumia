@@ -604,6 +604,26 @@ class HomeListBuilderTest {
     }
 
     @Test
+    fun `继续观看代表行落在聚合目录时仍按同地址隐藏副本过滤`() {
+        val url = "http://192.168.1.10/media/secret.mkv"
+        val aggregateCopy = video(1, "secret", parentId = "30", resourceUrl = url)
+        val hiddenCopy = video(2, "secret", parentId = "20", resourceUrl = url)
+        val normal = video(3, "A", parentId = "10")
+        val items = HomeListBuilder.build(
+            state(
+                all = listOf(aggregateCopy, hiddenCopy, normal),
+                directories = mapOf("1:10" to "电影", "1:20" to "ADULT", "1:30" to "All Video"),
+                continueItems = listOf(
+                    ContinueItem(aggregateCopy, WatchState(1, 600_000, 3_600_000, 2000)),
+                    ContinueItem(normal, WatchState(3, 600_000, 3_600_000, 1000)),
+                ),
+            ),
+        )
+        val row = items.filterIsInstance<HomeListItem.ContinueRow>().single()
+        assertEquals(listOf(3L), row.items.map { it.media.id })
+    }
+
+    @Test
     fun `同一影片的重复观看记录只保留最近一条`() {
         val first = video(1, "A", resourceUrl = "http://192.168.1.10/media/A.mkv")
         val copy = video(2, "A", resourceUrl = "http://192.168.1.10/media/A.mkv")
@@ -647,5 +667,55 @@ class HomeListBuilderTest {
         val items = HomeListBuilder.build(state(continueItems = continueItems))
         val row = items.filterIsInstance<HomeListItem.ContinueRow>().single()
         assertEquals((12L downTo 3L).toList(), row.items.map { it.media.id })
+    }
+
+    @Test
+    fun `分组播放列表跨目录合并小分组并按文件名排序`() {
+        val all = listOf(
+            video(1, "S2E2", parentId = "12"),
+            video(2, "S1E2", parentId = "11"),
+            video(3, "S2E1", parentId = "12"),
+            video(4, "S1E1", parentId = "11"),
+        )
+        val directories = mapOf("1:1" to "剧集", "1:11" to "第一季", "1:12" to "第二季")
+        val parents = mapOf("1:1" to "1:0", "1:11" to "1:1", "1:12" to "1:1")
+
+        val playlist = HomeListBuilder.groupVideosOf(all, directories, parents, all[1])
+
+        assertEquals(listOf(4L, 2L, 3L, 1L), playlist.map { it.id })
+    }
+
+    @Test
+    fun `聚合目录播放行按资源地址归入所属分组`() {
+        val real = listOf(
+            video(1, "A", parentId = "10", resourceUrl = "http://nas/A.mkv"),
+            video(2, "B", parentId = "10", resourceUrl = "http://nas/B.mkv"),
+            video(3, "C", parentId = "10", resourceUrl = "http://nas/C.mkv"),
+            video(4, "D", parentId = "10", resourceUrl = "http://nas/D.mkv"),
+            video(5, "E", parentId = "20", resourceUrl = "http://nas/E.mkv"),
+        )
+        val aggregateCopy = video(99, "A", parentId = "2\$8", resourceUrl = "http://nas/A.mkv")
+        val directories = mapOf(
+            "1:2" to "Video",
+            "1:2\$8" to "All Video",
+            "1:10" to "电影",
+            "1:20" to "纪录片",
+        )
+        val parents = mapOf("1:2" to "1:0", "1:2\$8" to "1:2", "1:10" to "1:0", "1:20" to "1:0")
+
+        val playlist = HomeListBuilder.groupVideosOf(real + aggregateCopy, directories, parents, aggregateCopy)
+
+        assertEquals(listOf(99L, 2L, 3L, 4L), playlist.map { it.id })
+    }
+
+    @Test
+    fun `找不到所属分组时只返回当前影片`() {
+        val aggregateCopy = video(99, "A", parentId = "2\$8", resourceUrl = "http://nas/A.mkv")
+        val directories = mapOf("1:2" to "Video", "1:2\$8" to "All Video")
+        val parents = mapOf("1:2" to "1:0", "1:2\$8" to "1:2")
+
+        val playlist = HomeListBuilder.groupVideosOf(listOf(aggregateCopy), directories, parents, aggregateCopy)
+
+        assertEquals(listOf(99L), playlist.map { it.id })
     }
 }

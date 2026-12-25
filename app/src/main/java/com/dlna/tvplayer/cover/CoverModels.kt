@@ -37,6 +37,10 @@ data class CoverRecord(
     val width: Int,
     val height: Int,
     val identity: CoverIdentity,
+    /** 截帧封面附带保存的横版图文件名：竖版主图用于首页封面，横版图用于详情页海报。 */
+    val landscapeFileName: String? = null,
+    /** 截帧时整帧画面的签名，手动换帧时用于避开与旧帧重复的画面（主图为竖版裁切，不能直接用它计算）。 */
+    val frameSignature: Long? = null,
 )
 
 data class CoverFailure(

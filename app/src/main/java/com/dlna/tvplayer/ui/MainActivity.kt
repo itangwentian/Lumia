@@ -2,6 +2,7 @@ package com.dlna.tvplayer.ui
 
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import android.annotation.SuppressLint
 import android.app.Dialog
 import android.os.Build
@@ -42,6 +43,7 @@ import com.dlna.tvplayer.ui.home.PosterLoader
 import com.dlna.tvplayer.ui.library.LibraryActivity
 import com.dlna.tvplayer.ui.player.PlayerActivity
 import com.dlna.tvplayer.ui.settings.SettingsActivity
+import com.dlna.tvplayer.ui.widget.ColumnGridLayoutManager
 import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +62,15 @@ class MainActivity : ComponentActivity() {
     private lateinit var posterLoader: PosterLoader
     private val container by lazy { (application as TvPlayerApp).container }
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    /** 详情页左右键切换影片后返回：回传当前查看的影片 id，用于定位首页海报。 */
+    private val detailLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val viewedId = result.data?.getLongExtra(DetailActivity.RESULT_MEDIA_ID, 0L) ?: 0L
+        if (viewedId > 0L) focusViewedMedia(viewedId)
+    }
 
     private var savedScrollPosition = 0
     private var initialContentHandled = false
@@ -122,7 +133,7 @@ class MainActivity : ComponentActivity() {
             onContinueLongPress = { item -> showOptionsMenu(continueOverride = item) },
             onCoverVisible = { mediaId -> viewModel.onCoverVisible(mediaId) },
         )
-        val layoutManager = GridLayoutManager(this, HomeListBuilder.COLUMNS)
+        val layoutManager = ColumnGridLayoutManager(this, HomeListBuilder.COLUMNS)
         layoutManager.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
             override fun getSpanSize(position: Int): Int {
                 val item = homeAdapter.currentList.getOrNull(position)
@@ -145,6 +156,20 @@ class MainActivity : ComponentActivity() {
                 container.coverEngine.setScrollPaused(paused)
             }
         })
+        binding.homeGrid.viewTreeObserver.addOnGlobalFocusChangeListener { old, new ->
+            fun info(v: View?): String {
+                if (v == null) return "null"
+                val direct = binding.homeGrid.findContainingItemView(v) ?: v
+                val pos = if (direct.parent === binding.homeGrid) {
+                    binding.homeGrid.getChildAdapterPosition(direct)
+                } else {
+                    RecyclerView.NO_POSITION
+                }
+                val lp = direct.layoutParams as? GridLayoutManager.LayoutParams
+                return "${v.javaClass.simpleName} pos=$pos span=${lp?.spanIndex}/${lp?.spanSize} top=${direct.top}"
+            }
+            android.util.Log.i("FocusDbg", "globalFocus old=${info(old)} new=${info(new)}")
+        }
     }
 
     /**
@@ -193,7 +218,7 @@ class MainActivity : ComponentActivity() {
 
     /** 设置开启且有封面与简介的影视先进入介绍页，在该页面按“立即播放”开始播放；否则保持直接播放。 */
     private fun openMedia(media: StoredMedia) {
-        val request = CoverQuery.fromTitle(media.title, media.durationMs)
+        val request = viewModel.requestFor(media)
         val meta = request?.let { container.mediaMetadata.peek(it) }
         val hasLocalCover = !media.albumArtUrl.isNullOrBlank()
         if (container.settings.detailPageEnabled &&
@@ -201,14 +226,16 @@ class MainActivity : ComponentActivity() {
             meta != null &&
             meta.isDetailReady(hasLocalCover)
         ) {
-            DetailActivity.start(
-                this,
-                media.id,
-                request.cacheKey,
-                meta.title.ifBlank { media.title },
-                media.title,
-                media.durationMs,
-                media.albumArtUrl,
+            detailLauncher.launch(
+                DetailActivity.createIntent(
+                    this,
+                    media.id,
+                    request.cacheKey,
+                    meta.title.ifBlank { media.title },
+                    media.title,
+                    media.durationMs,
+                    media.albumArtUrl,
+                ),
             )
         } else {
             PlayerActivity.start(this, media.id)
@@ -606,7 +633,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun render(state: HomeUiState) {
-        binding.homeStatus.text = when {
+        val statusText = when {
             state.scanning?.running == true ->
                 getString(R.string.home_scanning, state.scanning.indexed)
 
@@ -620,8 +647,11 @@ class MainActivity : ComponentActivity() {
             state.discovery == DeviceRepository.DiscoveryState.SEARCHING -> getString(R.string.home_searching)
             else -> getString(R.string.home_no_device)
         }
-        binding.homeStatus.isFocusable = state.devices.size > 1
-        binding.homeStatus.isClickable = state.devices.size > 1
+        // 封面/元数据等状态刷新也会触发 render；内容未变时跳过赋值，避免无谓的 requestLayout 打断网格布局。
+        if (binding.homeStatus.text.toString() != statusText) binding.homeStatus.text = statusText
+        val statusFocusable = state.devices.size > 1
+        if (binding.homeStatus.isFocusable != statusFocusable) binding.homeStatus.isFocusable = statusFocusable
+        if (binding.homeStatus.isClickable != statusFocusable) binding.homeStatus.isClickable = statusFocusable
         if (!shouldRebuildList(state)) return
         renderedState = state
         // 海量列表的索引/分组装配放到后台线程，避免主线程卡顿；被更新的装配取消时丢弃旧结果。
@@ -682,6 +712,34 @@ class MainActivity : ComponentActivity() {
             }
         }
         return false
+    }
+
+    /**
+     * 详情页左右键切换到同分组其他影片后返回：在主列表中定位该影片的海报，
+     * 滚动使其进入视口并选中聚焦；未找到对应海报时保持原焦点。
+     */
+    private fun focusViewedMedia(mediaId: Long) {
+        val position = homeAdapter.currentList.indexOfFirst {
+            it is HomeListItem.Poster && it.media.id == mediaId
+        }
+        if (position < 0) return
+        val grid = binding.homeGrid
+        grid.stopScroll()
+        grid.scrollToPosition(position)
+        focusGridPositionWhenReady(position, FOCUS_POSITION_ATTEMPTS)
+    }
+
+    /** RecyclerView 滚动后目标条目可能尚未完成布局绑定，逐帧重试直到海报视图可聚焦。 */
+    private fun focusGridPositionWhenReady(position: Int, attempts: Int) {
+        val grid = binding.homeGrid
+        val layoutManager = grid.layoutManager as? GridLayoutManager ?: return
+        val itemView = layoutManager.findViewByPosition(position)
+        if (itemView != null && focusFirstFocusableView(itemView)) return
+        if (attempts <= 0) return
+        grid.post {
+            if (layoutManager.findViewByPosition(position) == null) grid.scrollToPosition(position)
+            focusGridPositionWhenReady(position, attempts - 1)
+        }
     }
 
     /** TV 焦点初始落在首个可聚焦条目（优先继续观看卡片），已有焦点时不抢焦点。 */
@@ -788,5 +846,8 @@ class MainActivity : ComponentActivity() {
         /** 离屏条目缓存数量与预取数量：配合回收池降低 6 列网格快速滚动时的创建/绑定开销。 */
         const val ITEM_VIEW_CACHE_SIZE = 18
         const val PREFETCH_ITEM_COUNT = 12
+
+        /** 详情页返回定位目标海报时等待其布局完成的最大逐帧重试次数。 */
+        const val FOCUS_POSITION_ATTEMPTS = 12
     }
 }

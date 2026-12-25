@@ -45,7 +45,7 @@ class LibraryAdapter(
                 titleResolver.local(row.title),
             )
             holder.titleJob = scope.launch {
-                val display = titleResolver.resolve(row.title, allowFetch = true, durationMs = row.durationMs)
+                val display = titleResolver.resolve(row.title, allowFetch = true, durationMs = row.durationMs, adult = row.adult)
                 if (holder.boundKey == key) {
                     MediaTitleUi.show(holder.binding.libraryRowTitle, holder.binding.libraryRowFile, display)
                 }

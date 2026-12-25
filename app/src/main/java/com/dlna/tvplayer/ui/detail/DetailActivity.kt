@@ -40,7 +40,6 @@ import com.dlna.tvplayer.ui.MiniPlayerHost
 import com.dlna.tvplayer.ui.home.CoverQuery
 import com.dlna.tvplayer.ui.home.CoverRequest
 import com.dlna.tvplayer.ui.home.HomeListBuilder
-import com.dlna.tvplayer.ui.home.HomeUiState
 import com.dlna.tvplayer.ui.home.PosterLoader
 import com.dlna.tvplayer.ui.player.PlayerActivity
 import kotlinx.coroutines.CoroutineScope
@@ -84,6 +83,8 @@ class DetailActivity : ComponentActivity() {
     private val container by lazy { (application as TvPlayerApp).container }
 
     private var mediaId = 0L
+    /** 进入详情页时最初打开的影片，用于返回首页时判断是否发生过左右键切换。 */
+    private var originMediaId = 0L
     private var rawFileName = ""
     private var fallbackTitle = ""
     private var durationMs: Long? = null
@@ -146,10 +147,13 @@ class DetailActivity : ComponentActivity() {
         miniPlayerHost = MiniPlayerHost(this, binding.miniPlayer, container.playback)
 
         mediaId = intent.getLongExtra(EXTRA_MEDIA_ID, 0L)
+        originMediaId = mediaId
         rawFileName = intent.getStringExtra(EXTRA_FILE_NAME).orEmpty()
         fallbackTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         durationMs = intent.getLongExtra(EXTRA_DURATION_MS, 0L).takeIf { it > 0L }
-        request = CoverQuery.fromTitle(rawFileName.ifBlank { fallbackTitle }, durationMs)
+        request = CoverQuery.fromTitle(rawFileName.ifBlank { fallbackTitle }, durationMs,
+            intent.getStringExtra(EXTRA_CACHE_KEY)?.startsWith("adult:") == true,
+        )
 
         initBrand()
         renderTitle(null)
@@ -416,13 +420,13 @@ class DetailActivity : ComponentActivity() {
         resetIdleTimer()
     }
 
-    // ---------------- 同目录影片切换 ----------------
+    // ---------------- 同分组影片切换 ----------------
 
     private fun loadDirectorySiblings() {
         val id = mediaId
         uiScope.launch {
             val playlist = withContext(Dispatchers.IO) {
-                container.mediaStore.sameDirectoryPlaylist(id)
+                HomeListBuilder.groupVideosOf(container.mediaStore, id)
             }
             if (mediaId != id) return@launch
             directorySiblings = playlist
@@ -430,8 +434,8 @@ class DetailActivity : ComponentActivity() {
     }
 
     /**
-     * 详情首屏左右键切换同目录的上一部 / 下一部影片：在同一 Activity 内重置并加载目标影片的
-     * 元数据、背景与影评，不堆叠新的详情页；已到目录首尾时保持当前影片。
+     * 详情首屏左右键切换同分组的上一部 / 下一部影片：在同一 Activity 内重置并加载目标影片的
+     * 元数据、背景与影评，不堆叠新的详情页；已到分组首尾时保持当前影片。
      */
     private fun switchSibling(delta: Int) {
         if (screen != Screen.DETAIL || screensaverActive || detailSwitchInProgress) return
@@ -475,7 +479,9 @@ class DetailActivity : ComponentActivity() {
         rawFileName = media.title
         fallbackTitle = fallbackTitleOverride ?: media.title
         durationMs = media.durationMs
-        request = CoverQuery.fromTitle(rawFileName.ifBlank { fallbackTitle }, durationMs)
+        request = CoverQuery.fromTitle(rawFileName.ifBlank { fallbackTitle }, durationMs,
+            intent.getStringExtra(EXTRA_CACHE_KEY)?.startsWith("adult:") == true,
+        )
 
         // 清空上一部影片的所有展示与抓取状态，第二屏影评随新影片重新加载。
         loadState = LoadState.LOADING
@@ -496,6 +502,8 @@ class DetailActivity : ComponentActivity() {
         backdropUrls = emptyList()
         currentBackdropBitmap = null
         binding.detailBackdrop.setImageDrawable(null)
+        binding.detailPoster.setImageDrawable(null)
+        binding.detailPoster.visibility = View.GONE
 
         render(null)
         updatePlayPrompt()
@@ -589,11 +597,16 @@ class DetailActivity : ComponentActivity() {
     private fun fadeOutDetailContent() {
         binding.detailScreen.animate().cancel()
         binding.detailBackdrop.animate().cancel()
+        binding.detailPoster.animate().cancel()
         binding.detailScreen.animate()
             .alpha(0f)
             .setDuration(SWITCH_FADE_OUT_MS)
             .start()
         binding.detailBackdrop.animate()
+            .alpha(0f)
+            .setDuration(SWITCH_FADE_OUT_MS)
+            .start()
+        binding.detailPoster.animate()
             .alpha(0f)
             .setDuration(SWITCH_FADE_OUT_MS)
             .start()
@@ -602,11 +615,16 @@ class DetailActivity : ComponentActivity() {
     private fun fadeInDetailContent() {
         binding.detailScreen.alpha = 0f
         binding.detailBackdrop.alpha = 0f
+        binding.detailPoster.alpha = 0f
         binding.detailScreen.animate()
             .alpha(1f)
             .setDuration(SWITCH_FADE_IN_MS)
             .start()
         binding.detailBackdrop.animate()
+            .alpha(1f)
+            .setDuration(SWITCH_FADE_IN_MS)
+            .start()
+        binding.detailPoster.animate()
             .alpha(1f)
             .setDuration(SWITCH_FADE_IN_MS)
             .start()
@@ -616,8 +634,10 @@ class DetailActivity : ComponentActivity() {
     private fun resetDetailAlpha() {
         binding.detailScreen.animate().cancel()
         binding.detailBackdrop.animate().cancel()
+        binding.detailPoster.animate().cancel()
         binding.detailScreen.alpha = 1f
         binding.detailBackdrop.alpha = 1f
+        binding.detailPoster.alpha = 1f
     }
 
     private fun exitScreensaver(restoreOrigin: Boolean) {
@@ -640,19 +660,9 @@ class DetailActivity : ComponentActivity() {
         resetIdleTimer()
     }
 
-    /** 与首页分组一致：按目录分组并合并小分组，取当前影片所在分组；找不到时退回同目录播放列表。 */
-    private fun groupVideosOf(media: StoredMedia): List<StoredMedia> {
-        val (titles, parents) = container.mediaStore.directoryMaps(media.deviceId)
-        val groups = HomeListBuilder.directoryGroups(
-            HomeUiState(
-                allVideos = container.mediaStore.videos(media.deviceId),
-                directoryTitles = titles,
-                directoryParents = parents,
-            ),
-        )
-        return groups.firstOrNull { group -> group.videos.any { it.id == media.id } }?.videos
-            ?: container.mediaStore.sameDirectoryPlaylist(media.id)
-    }
+    /** 按首页分组规则取当前影片所在分组的可播放影片列表。 */
+    private fun groupVideosOf(media: StoredMedia): List<StoredMedia> =
+        HomeListBuilder.groupVideosOf(container.mediaStore, media)
 
     // ---------------- 元数据与影评 ----------------
 
@@ -693,7 +703,7 @@ class DetailActivity : ComponentActivity() {
             if (fetched != null && fetched.found) {
                 loadState = LoadState.READY
                 render(fetched)
-                if (fetched.reviewsRevision < MediaMetadata.REVIEWS_REVISION) {
+                if (fetched.needsReviews) {
                     reviewsRefreshing = true
                     renderReviews()
                     val refreshed = withContext(Dispatchers.IO) {
@@ -727,7 +737,11 @@ class DetailActivity : ComponentActivity() {
         reviewsExhausted = found?.reviewsExhausted ?: false
         renderTitle(found)
         renderDetailInfo(found)
-        applyReviews(found?.reviews.orEmpty())
+        val incoming = found?.reviews.orEmpty()
+        if (found?.usesTmdbReviews == true) {
+            reviews = emptyList()
+            applyReviews(incoming.filter { it.source == "TMDB" })
+        } else applyReviews(incoming)
         loadBackdrop(found)
         updatePlayPrompt()
         renderReviews()
@@ -1126,22 +1140,61 @@ class DetailActivity : ComponentActivity() {
     }
 
     /**
-     * 本地已保存封面只作背景回退：仅在横版（视频帧/横版剧照）时使用，
-     * 竖版海报不拉伸铺满，改为保留暗色渐变背景。
+     * 本地已保存封面作背景回退：优先后台读取截帧附带的横版图铺满背景；
+     * 无横版时按主图方向处理——横版（旧截帧/横版剧照）铺满背景，
+     * ADULT 路径的竖版海报以卡片形式展示在右侧，避免详情页只剩暗色渐变。
+     * 非 ADULT 的竖版海报不展示；后续若拉到横版背景会替换竖版海报。
      */
     private fun showSavedBackdrop(mediaKey: String, version: Int, record: CoverRecord?) {
-        if (record == null || record.width <= record.height) return
+        if (record == null) return
+        val hasLandscapeVariant = !record.landscapeFileName.isNullOrBlank()
+        val primaryIsLandscape = record.width > record.height
+        if (!hasLandscapeVariant && !primaryIsLandscape && request?.adult != true) return
         uiScope.launch {
-            val bitmap = posterLoader.loadSaved(
-                mediaKey,
-                version,
-                BACKDROP_TARGET_W,
-                BACKDROP_TARGET_H,
-                COVER_VISIBLE_PRIORITY,
-            ) ?: return@launch
+            var usedLandscape = hasLandscapeVariant || primaryIsLandscape
+            var bitmap = if (hasLandscapeVariant) {
+                posterLoader.loadSaved(
+                    mediaKey,
+                    version,
+                    BACKDROP_TARGET_W,
+                    BACKDROP_TARGET_H,
+                    COVER_VISIBLE_PRIORITY,
+                    landscape = true,
+                )
+            } else {
+                null
+            }
+            if (bitmap == null) {
+                // 横版图缺失或损坏时退回主封面，按主图方向选择展示方式。
+                usedLandscape = primaryIsLandscape
+                if (!usedLandscape && request?.adult != true) return@launch
+                bitmap = posterLoader.loadSaved(
+                    mediaKey,
+                    version,
+                    BACKDROP_TARGET_W,
+                    BACKDROP_TARGET_H,
+                    COVER_VISIBLE_PRIORITY,
+                )
+            }
+            if (bitmap == null) return@launch
             if (coverMediaKey != mediaKey || loadedBackdropUrl != null) return@launch
-            showBackdrop(bitmap)
+            if (usedLandscape) showLandscapeBackdrop(bitmap) else showPortraitPoster(bitmap)
         }
+    }
+
+    /** 横版背景铺满全屏，同时隐藏竖版海报，保证横版优先。 */
+    private fun showLandscapeBackdrop(bitmap: Bitmap) {
+        binding.detailPoster.setImageDrawable(null)
+        binding.detailPoster.visibility = View.GONE
+        showBackdrop(bitmap)
+    }
+
+    /** 竖版海报在右侧卡片区域内完整展示，不拉伸铺满全屏。 */
+    private fun showPortraitPoster(bitmap: Bitmap) {
+        currentBackdropBitmap = null
+        binding.detailBackdrop.setImageDrawable(null)
+        binding.detailPoster.setImageBitmap(bitmap)
+        binding.detailPoster.visibility = View.VISIBLE
     }
 
     private fun resolveCoverTarget(mediaId: Long = this.mediaId): Pair<String, CoverTarget>? {
@@ -1154,13 +1207,13 @@ class DetailActivity : ComponentActivity() {
             directoryTitles = container.mediaStore.directoryTitles(media.deviceId),
             directoryParents = container.mediaStore.directoryParents(media.deviceId),
             controlUrl = device.controlUrl,
-            titleKey = CoverQuery.fromTitle(media.title, media.durationMs)?.cacheKey,
+            titleKey = CoverQuery.fromTitle(media.title, media.durationMs, request?.adult == true)?.cacheKey,
         )
     }
 
     /**
-     * 背景图依次使用：剧集单集剧照 / TMDB 横版背景，缺失时保留已显示的横版封面帧，
-     * 都没有时停在暗色渐变。多张背景按序轮播并交叉淡入。
+     * 背景图依次使用：剧集单集剧照 / TMDB 横版背景，缺失时保留已显示的本地封面
+     * （ADULT 竖版海报贴右侧展示），都没有时停在暗色渐变。多张背景按序轮播并交叉淡入。
      */
     private fun loadBackdrop(meta: MediaMetadata?) {
         val urls = buildList {
@@ -1191,7 +1244,7 @@ class DetailActivity : ComponentActivity() {
                 if (!isActive) return@launch
                 if (bitmap != null) {
                     loadedBackdropUrl = url
-                    showBackdrop(bitmap)
+                    showLandscapeBackdrop(bitmap)
                 }
                 if (urls.size <= 1) break
                 index = (index + 1) % urls.size
@@ -1203,7 +1256,10 @@ class DetailActivity : ComponentActivity() {
     private fun showBackdrop(bitmap: Bitmap) {
         val previous = currentBackdropBitmap
         currentBackdropBitmap = bitmap
-        if (previous != null && previous !== bitmap) {
+        // 仅在两张横版背景间交叉淡入；横竖版切换直接替换，避免过渡层拉伸竖版画面。
+        val sameOrientation = previous != null &&
+            (previous.width > previous.height) == (bitmap.width > bitmap.height)
+        if (previous != null && previous !== bitmap && sameOrientation) {
             val transition = TransitionDrawable(
                 arrayOf(BitmapDrawable(resources, previous), BitmapDrawable(resources, bitmap)),
             )
@@ -1271,6 +1327,13 @@ class DetailActivity : ComponentActivity() {
         backdropSlideJob = null
         super.onStop()
         miniPlayerHost.onStop()
+    }
+
+    override fun finish() {
+        if (mediaId > 0L && mediaId != originMediaId) {
+            setResult(RESULT_OK, Intent().putExtra(RESULT_MEDIA_ID, mediaId))
+        }
+        super.finish()
     }
 
     override fun onDestroy() {
@@ -1355,6 +1418,12 @@ class DetailActivity : ComponentActivity() {
         binding.detailScreen.setPadding(px(100), px(64), px(100), px(54))
         setTextSize(binding.detailBrand, 28)
         binding.detailInfo.layoutParams = binding.detailInfo.layoutParams.apply { width = px(1080) }
+        binding.detailPoster.layoutParams = (binding.detailPoster.layoutParams as ViewGroup.MarginLayoutParams).apply {
+            width = px(520)
+            height = px(780)
+            topMargin = px(150)
+            marginEnd = px(100)
+        }
 
         setTextSize(binding.detailOriginalTitle, 24)
         setTopMargin(binding.detailOriginalTitle, 16)
@@ -1413,6 +1482,8 @@ class DetailActivity : ComponentActivity() {
     }
 
     companion object {
+        /** 返回首页时回传的当前查看影片 id，首页据此滚动并选中对应海报。 */
+        const val RESULT_MEDIA_ID = "result_media_id"
         private const val BACKDROP_TARGET_W = 1920
         private const val BACKDROP_TARGET_H = 1080
         private const val BACKDROP_INTERVAL_MS = 6_000L
@@ -1436,7 +1507,7 @@ class DetailActivity : ComponentActivity() {
         private const val EXTRA_DURATION_MS = "duration_ms"
         private const val EXTRA_ALBUM_ART_URL = "album_art_url"
 
-        fun start(
+        fun createIntent(
             context: Context,
             mediaId: Long,
             cacheKey: String,
@@ -1444,16 +1515,12 @@ class DetailActivity : ComponentActivity() {
             fileName: String,
             durationMs: Long? = null,
             albumArtUrl: String? = null,
-        ) {
-            context.startActivity(
-                Intent(context, DetailActivity::class.java)
-                    .putExtra(EXTRA_MEDIA_ID, mediaId)
-                    .putExtra(EXTRA_CACHE_KEY, cacheKey)
-                    .putExtra(EXTRA_TITLE, title)
-                    .putExtra(EXTRA_FILE_NAME, fileName)
-                    .putExtra(EXTRA_DURATION_MS, durationMs ?: 0L)
-                    .putExtra(EXTRA_ALBUM_ART_URL, albumArtUrl),
-            )
-        }
+        ): Intent = Intent(context, DetailActivity::class.java)
+            .putExtra(EXTRA_MEDIA_ID, mediaId)
+            .putExtra(EXTRA_CACHE_KEY, cacheKey)
+            .putExtra(EXTRA_TITLE, title)
+            .putExtra(EXTRA_FILE_NAME, fileName)
+            .putExtra(EXTRA_DURATION_MS, durationMs ?: 0L)
+            .putExtra(EXTRA_ALBUM_ART_URL, albumArtUrl)
     }
 }

@@ -65,7 +65,13 @@ object CoverIdentityPolicy {
     /** 任一方已知且不一致即冲突；未知字段不视为冲突。 */
     private fun conflicts(cached: CoverIdentity, incoming: CoverIdentity): Boolean {
         if (cached.fileName != null && incoming.fileName != null && cached.fileName != incoming.fileName) return true
-        if (cached.dirPath != null && incoming.dirPath != null && cached.dirPath != incoming.dirPath) return true
+        if (cached.dirPath != null && incoming.dirPath != null && cached.dirPath != incoming.dirPath) {
+            // 旧索引只存直接父目录。同一 ObjectID 且文件信息齐全一致时复用原图。
+            val legacyPath = cached.dirPath == "/" + incoming.dirPath.substringAfterLast('/') &&
+                cached.fileName != null && cached.sizeBytes != null && cached.durationMs != null &&
+                confirmsSameContent(cached.copy(dirPath = incoming.dirPath), incoming)
+            if (!legacyPath) return true
+        }
         if (cached.sizeBytes != null && cached.sizeBytes > 0 && incoming.sizeBytes != null && incoming.sizeBytes > 0 &&
             cached.sizeBytes != incoming.sizeBytes
         ) {

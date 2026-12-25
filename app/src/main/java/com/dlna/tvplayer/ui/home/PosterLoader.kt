@@ -92,9 +92,10 @@ class PosterLoader(
         targetWidth: Int = 320,
         targetHeight: Int = 480,
         priority: Long = 0L,
+        landscape: Boolean = false,
     ): Bitmap? {
         if (mediaKey.isNullOrBlank() || version <= 0) return null
-        val key = savedKey(mediaKey, version, targetWidth, targetHeight)
+        val key = savedKey(mediaKey, version, targetWidth, targetHeight, landscape)
         memory.get(key)?.let { return it }
         val store = coverStore ?: return null
         return withContext(Dispatchers.IO) {
@@ -102,7 +103,7 @@ class PosterLoader(
             savedSemaphore.acquire(priority)
             try {
                 memory.get(key)?.let { return@withContext it }
-                val valid = runCatching { store.readValid(mediaKey) }.getOrNull()
+                val valid = runCatching { store.readValid(mediaKey, landscape) }.getOrNull()
                     ?: return@withContext null
                 // 读盘过程中版本已更新，旧版本文件已被清理，放弃本次解码。
                 if (valid.first.version != version) return@withContext null
@@ -117,8 +118,14 @@ class PosterLoader(
         }
     }
 
-    private fun savedKey(mediaKey: String, version: Int, targetWidth: Int, targetHeight: Int): String =
-        "saved:$mediaKey@$version#${targetWidth}x$targetHeight"
+    private fun savedKey(
+        mediaKey: String,
+        version: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        landscape: Boolean = false,
+    ): String =
+        "saved:$mediaKey@$version${if (landscape) ":landscape" else ""}#${targetWidth}x$targetHeight"
 
     /** 封面版本变化后清理该 mediaKey 的旧内存图，避免旧图滞留内存缓存。 */
     fun invalidateSaved(mediaKey: String) {

@@ -13,9 +13,9 @@ object MediaTitleUi {
     data class Display(val name: String, val fileName: String?)
 
     fun show(titleView: TextView, fileNameView: TextView, display: Display) {
-        titleView.text = display.name
+        if (titleView.text != display.name) titleView.text = display.name
         val fileName = display.fileName
-        fileNameView.text = fileName.orEmpty()
+        if (fileNameView.text != fileName.orEmpty()) fileNameView.text = fileName.orEmpty()
         fileNameView.visibility = if (fileName.isNullOrBlank()) View.GONE else View.VISIBLE
     }
 

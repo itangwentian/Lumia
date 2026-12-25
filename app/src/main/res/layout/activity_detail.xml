@@ -16,6 +16,20 @@
         android:contentDescription="@null"
         android:scaleType="centerCrop" />
 
+    <!-- 无横版背景时展示竖版海报：右侧留白卡片，避免竖图被全屏裁切 -->
+    <ImageView
+        android:id="@+id/detail_poster"
+        android:layout_width="260dp"
+        android:layout_height="390dp"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="75dp"
+        android:layout_marginEnd="50dp"
+        android:background="@drawable/detail_poster_bg"
+        android:clipToOutline="true"
+        android:contentDescription="@null"
+        android:scaleType="centerCrop"
+        android:visibility="gone" />
+
     <View
         android:layout_width="match_parent"
         android:layout_height="match_parent"

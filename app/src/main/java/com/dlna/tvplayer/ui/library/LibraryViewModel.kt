@@ -32,6 +32,7 @@ data class LibraryRow(
     val isContainer: Boolean,
     val subtitle: String?,
     val durationMs: Long? = null,
+    val adult: Boolean = false,
 )
 
 data class LibraryUiState(
@@ -110,6 +111,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         browseJob?.cancel()
         _uiState.value = LibraryUiState(loading = true, crumbs = trail)
         browseJob = viewModelScope.launch {
+            val adult = trail.drop(1).any { com.dlna.tvplayer.data.AdultDirectory.isAdultTitle(it.title) }
             val rows = mutableListOf<LibraryRow>()
             val seenObjectIds = HashSet<String>()
             try {
@@ -124,7 +126,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                         container.mediaStore.upsertDirectory(device, objectId, entries, generation)
                     }
                     entries.mapTo(seenObjectIds) { it.objectId }
-                    entries.filter(::isVisible).mapTo(rows) { it.toRow() }
+                    entries.filter(::isVisible).mapTo(rows) { it.toRow().copy(adult = adult) }
                     _uiState.value = _uiState.value.copy(rows = rows.toList())
                 }
                 // 目录已完整读完：清理服务端已移除的缓存项，避免首页继续展示旧分组与影片信息。
