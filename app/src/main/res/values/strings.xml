@@ -125,6 +125,8 @@
     <string name="settings_poster_screensaver_saved">海报屏保设置已更新</string>
     <string name="settings_tmdb_attribution">本应用使用 TMDB API 与 TMDB 提供的影视资料及图片，但未经 TMDB 认可或认证。\nThis product uses the TMDB API but is not endorsed or certified by TMDB.</string>
     <string name="settings_tmdb_logo_desc">TMDB Logo</string>
+    <string name="settings_author">作者：唐闻天</string>
+    <string name="settings_author_email">邮箱：v-vetang@qq.com</string>
     <string name="player_color_entry">画面</string>
     <string name="player_color_panel">画面 · 色彩输出</string>
     <string name="player_color_current">当前请求：%1$s（来源：%2$s）</string>
