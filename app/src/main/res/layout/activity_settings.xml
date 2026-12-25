@@ -200,15 +200,11 @@
                 android:textSize="16sp" />
         </LinearLayout>
 
-    </LinearLayout>
-    </ScrollView>
-
         <View
             android:id="@+id/settings_footer_divider"
             android:layout_width="match_parent"
             android:layout_height="1dp"
-            android:layout_marginStart="96dp"
-            android:layout_marginEnd="96dp"
+            android:layout_marginTop="32dp"
             android:background="@drawable/settings_footer_divider" />
 
         <LinearLayout
@@ -216,9 +212,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:paddingStart="96dp"
             android:paddingTop="16dp"
-            android:paddingEnd="96dp"
             android:paddingBottom="24dp">
 
             <ImageView
@@ -237,6 +231,37 @@
                 android:textColor="@color/text_secondary"
                 android:textSize="12sp" />
         </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@drawable/settings_footer_divider" />
+
+        <LinearLayout
+            android:id="@+id/settings_author_info"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingTop="16dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/settings_author"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="@string/settings_author_email"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+    </LinearLayout>
+    </ScrollView>
     </LinearLayout>
 
     <include
