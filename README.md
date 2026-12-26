@@ -25,6 +25,8 @@ Lumia（应用内显示名「Lumia · 流映」）是一个为 Android TV 与电
 
 ![Lumia 首页海报墙](docs/images/home-ui.png)
 
+![Lumia 主页模糊海报背景](docs/images/home-backdrop.png)
+
 ### 核心特色
 
 #### 海报墙与优雅分组
@@ -206,6 +208,8 @@ Lumia is a DLNA/DMP playback client for Android TV and TV boxes. **No account, n
 **Smart folder grouping** keeps the poster wall structured without feeling fragmented: videos are grouped by their parent directory, with the full folder path as the group title, and small folders with at most 4 videos are merged upward one level at a time until the group is large enough or reaches the top level.
 
 ![Lumia home poster wall](docs/images/home-ui.png)
+
+![Lumia home blurred poster backdrop](docs/images/home-backdrop.png)
 
 ### Highlights
 
