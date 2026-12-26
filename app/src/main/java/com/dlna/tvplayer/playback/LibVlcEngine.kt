@@ -55,6 +55,9 @@ class LibVlcEngine(
         const val STEREO_MODE_HEADPHONES = 6
         const val MICROS_PER_MS = 1000L
 
+        /** 输出视图重建后等待 Surface 完成切换，再触发暂停帧刷新。 */
+        const val PAUSED_FRAME_REFRESH_DELAY_MS = 120L
+
         /** libvlc-all AAR 自带的 HRTF 文件；应用默认数据目录无法定位到它，需要复制到私有目录后显式指定。 */
         const val HRTF_ASSET_PATH = "hrtfs/dodeca_and_7channel_3DSL_HRTF.sofa"
         const val HRTF_FILE_NAME = "dodeca_and_7channel_3DSL_HRTF.sofa"
@@ -128,14 +131,22 @@ class LibVlcEngine(
     private var listener: PlayerEngine.Listener? = null
     private var attachedHost: VideoOutputHost? = null
     private var attachedLayout: VLCVideoLayout? = null
+
+    /** 新挂载输出后，若播放器处于暂停状态需在 Surface 就绪时补渲染一帧当前画面。 */
+    private var pausedFrameRefreshPending = false
     @Volatile
     private var preferredVideoTrackId = -1
     private val observedSurfaceHolders = mutableListOf<SurfaceHolder>()
     private val surfaceCallback = object : SurfaceHolder.Callback {
-        override fun surfaceCreated(holder: SurfaceHolder) = ensureVideoTrackEnabled()
-
-        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
+        override fun surfaceCreated(holder: SurfaceHolder) {
             ensureVideoTrackEnabled()
+            refreshPausedFrameIfNeeded()
+        }
+
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            ensureVideoTrackEnabled()
+            refreshPausedFrameIfNeeded()
+        }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
     }
@@ -214,6 +225,7 @@ class LibVlcEngine(
             .onSuccess {
                 attachedHost = host
                 attachedLayout = layout
+                pausedFrameRefreshPending = true
                 observeSurfaceHolders(layout)
                 ensureVideoTrackEnabled()
             }
@@ -229,11 +241,13 @@ class LibVlcEngine(
         // detachViews 内部会禁用视频轨（setVideoTrack(-1)），记录当前轨道便于重新挂载后恢复。
         val currentTrack = runCatching { player.videoTrack }.getOrDefault(-1)
         if (currentTrack >= 0) preferredVideoTrackId = currentTrack
+        engineHandler.removeCallbacks(pausedFrameRefreshRunnable)
         unregisterSurfaceCallbacks()
         runCatching { player.detachViews() }
         attachedHost?.setOutputView(null)
         attachedHost = null
         attachedLayout = null
+        pausedFrameRefreshPending = false
     }
 
     /**
@@ -249,13 +263,35 @@ class LibVlcEngine(
         }
     }
 
+    private val pausedFrameRefreshRunnable = Runnable {
+        if (released || attachedLayout == null) return@Runnable
+        if (player.playerState != IMedia.State.Paused) return@Runnable
+        val current = player.time.takeIf { it > 0 } ?: lastReportedPositionMs
+        if (current <= 0) return@Runnable
+        player.setTime(current, false)
+    }
+
+    /**
+     * LibVLC 在暂停状态下重建输出视图后不会主动推出新帧，新 Surface 会停在空白画面。
+     * 这里在 Surface 就绪后稍作等待，再精确跳转到当前位置，促使解码输出重新渲染当前帧，同时保持暂停状态不变。
+     */
+    private fun refreshPausedFrameIfNeeded() {
+        if (!pausedFrameRefreshPending || attachedLayout == null) return
+        pausedFrameRefreshPending = false
+        engineHandler.removeCallbacks(pausedFrameRefreshRunnable)
+        engineHandler.postDelayed(pausedFrameRefreshRunnable, PAUSED_FRAME_REFRESH_DELAY_MS)
+    }
+
     private fun observeSurfaceHolders(layout: VLCVideoLayout) {
         val holders = mutableListOf<SurfaceHolder>()
         collectSurfaceHolders(layout, holders)
         for (holder in holders) {
             holder.addCallback(surfaceCallback)
             observedSurfaceHolders += holder
-            if (holder.surface?.isValid == true) ensureVideoTrackEnabled()
+            if (holder.surface?.isValid == true) {
+                ensureVideoTrackEnabled()
+                refreshPausedFrameIfNeeded()
+            }
         }
     }
 
