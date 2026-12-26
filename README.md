@@ -36,7 +36,7 @@ Lumia（应用内显示名「Lumia · 流映」）是一个为 Android TV 与电
 - 视频数不超过 4 个的小目录自动逐级向上合并，避免碎片化分组；组顺序按影片首次出现，组内按文件名自然升序，同一影片只出现一次。
 - 封面优先使用 DLNA 提供的 `albumArtURI`；缺失时按清洗后的片名与年份检索豆瓣、猫眼、爱奇艺、B 站、优酷等站点封面，多站评分后仅下载达标的 HTTPS 海报，失败则显示带片名、年份、分辨率的本地占位卡。
 - 元数据与封面缓存持久化：抓取失败不会删除或覆盖已有资料，重新扫描媒体库或手动更新也不清空已抓取成果；同一影片连续 50 次未匹配才回收缓存，任一来源匹配成功立即归零计数。
-- 「ADULT」目录（忽略大小写与首尾空白）及其所有子目录默认隐藏，在列表底部快速连按 8 次下键提示“继续按开启”后再连按 4 次解锁；其中影片只显示原始文件名，不解析中文名、不采用网络元数据标题。
+- 「ADULT」目录（忽略大小写与首尾空白）及其所有子目录默认隐藏，仅当焦点位于主页影视列表第一列时，在列表底部快速连按 8 次下键提示“继续按开启”后再连按 4 次解锁；其中影片只显示原始文件名，不解析中文名、不采用网络元数据标题。
 - 全部操作可由普通五向遥控器完成：焦点放大与亮色描边、网格保持列号、刷新时保留焦点、返回首页恢复滚动位置。
 - 提供 TV 横幅、Leanback 启动入口与标准 Android 启动器入口。
 
@@ -220,7 +220,7 @@ Lumia is a DLNA/DMP playback client for Android TV and TV boxes. **No account, n
 - Folders with 4 or fewer videos are merged upward level by level to avoid fragmented groups. Groups keep the order in which their videos first appear, and videos inside a group are sorted by natural filename order without duplicates.
 - Covers prefer the `albumArtURI` provided by DLNA. When missing, the app searches Douban, Maoyan, iQiyi, Bilibili, Youku, and other sites using the cleaned title and year, scores candidates across sites, and only downloads HTTPS posters above the threshold; otherwise it shows a local placeholder card with title, year, and resolution.
 - Metadata and cover caches are persistent: failed fetches never delete or overwrite existing data, and rescanning or manually refreshing keeps what has already been fetched. A cache entry is only reclaimed after 50 consecutive misses for the same video, and any successful match resets the counter to zero.
-- The "ADULT" folder (case-insensitive, trimmed) and all its subdirectories are hidden by default. Press Down 8 times quickly at the bottom of the list until prompted, then 4 more times to unlock. Videos inside only show their original file names, with no Chinese title parsing or online metadata titles.
+- The "ADULT" folder (case-insensitive, trimmed) and all its subdirectories are hidden by default. Only when focus is in the first column of the home video grid, press Down 8 times quickly at the bottom of the list until prompted, then 4 more times to unlock. Videos inside only show their original file names, with no Chinese title parsing or online metadata titles.
 - The whole app is operable with a regular five-way remote: focused items scale up with a bright outline, grids keep the column index, refreshes preserve focus, and returning home restores the scroll position.
 - Includes a TV banner, a Leanback launcher entry, and a standard Android launcher entry.
 

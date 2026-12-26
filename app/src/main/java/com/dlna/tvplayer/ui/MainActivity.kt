@@ -40,6 +40,7 @@ import com.dlna.tvplayer.ui.home.HomeListItem
 import com.dlna.tvplayer.ui.home.HomeListBuilder
 import com.dlna.tvplayer.ui.home.HomeListPatch
 import com.dlna.tvplayer.ui.home.HomeUiState
+import com.dlna.tvplayer.ui.home.HomeUnlockPolicy
 import com.dlna.tvplayer.ui.home.HomeViewModel
 import com.dlna.tvplayer.ui.home.PosterLoader
 import com.dlna.tvplayer.ui.library.LibraryActivity
@@ -293,12 +294,20 @@ class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
-    /** 列表已滑到底部且仍存在未解锁的成人分组时，下键连按才计入解锁。 */
+    /** 列表已滑到底部且仍存在未解锁的成人分组时，焦点位于第一列才计入下键连按解锁。 */
     private fun canTriggerAdultUnlock(): Boolean =
         hiddenContentLocked &&
             !viewModel.uiState.value.adultUnlocked &&
             binding.homeGrid.hasFocus() &&
-            isAtBottomFocusableRow()
+            isAtBottomFocusableRow() &&
+            isFocusOnFirstColumn()
+
+    /** 获焦项是否位于海报网格第一列；整行标题、继续观看横排等整行条目不视为第一列。 */
+    private fun isFocusOnFirstColumn(): Boolean {
+        val layoutParams = focusedGridChild()?.layoutParams as? GridLayoutManager.LayoutParams
+            ?: return false
+        return HomeUnlockPolicy.isFirstColumn(layoutParams.spanIndex, layoutParams.spanSize)
+    }
 
     /**
      * 列表底部快速连按 [ADULT_UNLOCK_HINT_PRESS_COUNT] 次下键先提示继续按，再多按
@@ -472,6 +481,15 @@ class MainActivity : ComponentActivity() {
         return false
     }
 
+    /** 从网格内获焦视图向上找到网格的直接子项（整张条目视图），找不到时返回 null。 */
+    private fun focusedGridChild(): View? {
+        var direct = binding.homeGrid.findFocus() ?: return null
+        while (direct.parent !== binding.homeGrid) {
+            direct = direct.parent as? View ?: return null
+        }
+        return direct
+    }
+
     /** 列表已到底且当前获焦项位于网格最下方的一行可聚焦条目上。 */
     private fun isAtBottomFocusableRow(): Boolean {
         val grid = binding.homeGrid
@@ -480,12 +498,7 @@ class MainActivity : ComponentActivity() {
         // 底部 padding 可能残留少量可滚动距离，不能只依赖 canScrollVertically；
         // 只要最后一个条目已进入可视区域，且焦点位于最下方一行即可触发。
         if (lastPosition < 0 || layoutManager.findLastVisibleItemPosition() < lastPosition) return false
-        val focused = grid.findFocus() ?: return false
-        var direct: View? = focused
-        while (direct != null && direct.parent !== binding.homeGrid) {
-            direct = direct.parent as? View
-        }
-        direct ?: return false
+        val direct = focusedGridChild() ?: return false
         var bottomMost = Int.MIN_VALUE
         for (i in 0 until binding.homeGrid.childCount) {
             val child = binding.homeGrid.getChildAt(i) ?: continue
@@ -498,12 +511,7 @@ class MainActivity : ComponentActivity() {
 
     /** 当前获焦项是否位于网格最上方的一行可聚焦条目上。 */
     private fun isAtTopFocusableRow(): Boolean {
-        val focused = binding.homeGrid.findFocus() ?: return false
-        var direct: View? = focused
-        while (direct != null && direct.parent !== binding.homeGrid) {
-            direct = direct.parent as? View
-        }
-        direct ?: return false
+        val direct = focusedGridChild() ?: return false
         var topMost = Int.MAX_VALUE
         for (i in 0 until binding.homeGrid.childCount) {
             val child = binding.homeGrid.getChildAt(i) ?: continue
