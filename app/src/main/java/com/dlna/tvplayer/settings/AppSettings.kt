@@ -41,6 +41,11 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(KEY_POSTER_SCREENSAVER_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_POSTER_SCREENSAVER_ENABLED, value).apply()
 
+    /** 主界面是否以当前选中影片的横版海报模糊图作为背景；默认开启。 */
+    var homeBackdropEnabled: Boolean
+        get() = prefs.getBoolean(KEY_HOME_BACKDROP_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_HOME_BACKDROP_ENABLED, value).apply()
+
     private companion object {
         const val KEY_API_KEY = "opensubtitles_api_key"
         const val KEY_PRIVACY = "subtitle_privacy_accepted"
@@ -48,5 +53,6 @@ class AppSettings(context: Context) {
         const val KEY_MINI_PLAYER_ENABLED = "mini_player_enabled"
         const val KEY_DETAIL_PAGE_ENABLED = "detail_page_enabled"
         const val KEY_POSTER_SCREENSAVER_ENABLED = "poster_screensaver_enabled"
+        const val KEY_HOME_BACKDROP_ENABLED = "home_backdrop_enabled"
     }
 }

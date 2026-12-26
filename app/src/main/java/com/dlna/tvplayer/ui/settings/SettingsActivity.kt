@@ -41,6 +41,7 @@ class SettingsActivity : ComponentActivity() {
         buildMiniPlayerOptions(settings)
         buildDetailPageOptions(settings)
         buildPosterScreensaverOptions(settings)
+        buildHomeBackdropOptions(settings)
         buildColorDefaultOptions(settings)
 
         lifecycleScope.launch {
@@ -191,6 +192,48 @@ class SettingsActivity : ComponentActivity() {
                             Toast.makeText(
                                 this@SettingsActivity,
                                 R.string.settings_poster_screensaver_saved,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            render()
+                        }
+                    }
+                    container.addView(view)
+                }
+        }
+        render()
+    }
+
+    /** 主页预览影视海报开关，选择后立即持久化；默认开启，开启后以选中影片横版海报的模糊图作为主页背景。 */
+    private fun buildHomeBackdropOptions(settings: AppSettings) {
+        val container = binding.settingsHomeBackdropOptions
+        fun render() {
+            container.removeAllViews()
+            val selected = settings.homeBackdropEnabled
+            listOf(true to R.string.settings_home_backdrop_on, false to R.string.settings_home_backdrop_off)
+                .forEach { (enabled, labelRes) ->
+                    val isSelected = enabled == selected
+                    val view = android.widget.TextView(this).apply {
+                        text = (if (isSelected) "● " else "") + getString(labelRes)
+                        textSize = 14f
+                        setTextColor(
+                            androidx.core.content.ContextCompat.getColor(
+                                this@SettingsActivity,
+                                if (isSelected) R.color.focus_stroke else R.color.text_primary,
+                            ),
+                        )
+                        setBackgroundResource(R.drawable.top_bar_button_bg)
+                        isFocusable = true
+                        isClickable = true
+                        setPadding(20, 14, 20, 14)
+                        layoutParams = android.widget.LinearLayout.LayoutParams(
+                            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginEnd = 12 }
+                        setOnClickListener {
+                            settings.homeBackdropEnabled = enabled
+                            Toast.makeText(
+                                this@SettingsActivity,
+                                R.string.settings_home_backdrop_saved,
                                 Toast.LENGTH_SHORT,
                             ).show()
                             render()

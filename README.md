@@ -1,4 +1,4 @@
-# CineNest · 影巢
+# Lumia · 流映
 
 > 把家里的 NAS，变成客厅里的流媒体体验。
 >
@@ -17,13 +17,13 @@
 
 ### 简介
 
-CineNest（应用内显示名「CineNest · 影巢」）是一个为 Android TV 与电视盒子打造的 DLNA/DMP 播放客户端。**无需账号、无需云端、无需转码**：连接家里的 NAS 或电脑媒体服务器后，应用会自动发现并索引影片，以海报墙呈现，并自动补全 TMDB 影视元数据；支持影视介绍页与瀑布流观众影评、LibVLC 全屏播放、多音轨与内嵌/外挂字幕、断点续播、边看边逛的小窗播放，以及基于片名与季集的在线字幕模糊搜索。全流程只需普通五向遥控器即可完成。
+Lumia（应用内显示名「Lumia · 流映」）是一个为 Android TV 与电视盒子打造的 DLNA/DMP 播放客户端。**无需账号、无需云端、无需转码**：连接家里的 NAS 或电脑媒体服务器后，应用会自动发现并索引影片，以海报墙呈现，并自动补全 TMDB 影视元数据；支持影视介绍页与瀑布流观众影评、LibVLC 全屏播放、多音轨与内嵌/外挂字幕、断点续播、边看边逛的小窗播放，以及基于片名与季集的在线字幕模糊搜索。全流程只需普通五向遥控器即可完成。
 
 **小窗播放**是它最顺手的设计之一：全屏播放时按返回键，影片立刻收进右下角 16:9 小窗继续播放，不中断、不重载；你可以同时回到首页翻海报墙、浏览媒体源目录、查看介绍页或调整设置。小窗不抢焦点、不拦截遥控器按键，再次打开同一影片即可无缝回到全屏。
 
 **优雅的分组方案**让海报墙既保留目录结构，又不显得零碎：影片按所在目录分组，标题显示完整目录路径；视频数不超过 4 个的小目录会自动逐级向上合并，直到凑够数量或到达顶层，让散落在浅层文件夹里的影片自然聚合成少数几组。
 
-![CineNest 首页海报墙](docs/images/home-ui.png)
+![Lumia 首页海报墙](docs/images/home-ui.png)
 
 ### 核心特色
 
@@ -44,14 +44,14 @@ CineNest（应用内显示名「CineNest · 影巢」）是一个为 Android TV 
 - 介绍页按遥控器左右键可切换同目录的上一部 / 下一部影片，同步刷新元数据、背景、封面与续播状态；小窗播放时同样可浏览介绍页。
 - **海报屏保**：停留在详情页首屏超过 5 分钟无操作，自动进入同分组海报轮播，每 1 分钟随机切换一部影片（一轮内不重复）；按任意键退出，确认键直接播放当前影片，下键查看影评，返回恢复最初打开的影片。可在设置中开启 / 关闭。
 
-![CineNest 影视介绍页](docs/images/detail.png)
+![Lumia 影视介绍页](docs/images/detail.png)
 
 #### 瀑布流观众影评
 
 - 介绍页按遥控器下键进入「观众影评」：两列卡片瀑布流，汇聚豆瓣与猫眼影评并按正文去重，卡片始终显示全文。
 - 浏览到末尾附近自动分页增量加载，最多 60 条，边翻边加载。
 
-![CineNest 观众影评](docs/images/reviews.png)
+![Lumia 观众影评](docs/images/reviews.png)
 
 #### 小窗播放
 
@@ -190,7 +190,7 @@ app/src/main/java/com/dlna/tvplayer/
 - 播放内核 LibVLC 以动态链接方式使用，遵循 LGPL-2.1-or-later；第三方组件清单与合规说明见 [docs/licenses.md](docs/licenses.md)。
 - 应用不内置任何影片、字幕或封面内容。请仅播放你拥有合法访问权限的媒体，并遵守 OpenSubtitles 等服务条款。
 
-[回到顶部](#cinenest--影巢)
+[回到顶部](#lumia--流映)
 
 ---
 
@@ -198,13 +198,13 @@ app/src/main/java/com/dlna/tvplayer/
 
 ### Overview
 
-CineNest is a DLNA/DMP playback client for Android TV and TV boxes. **No account, no cloud, no transcoding**: connect it to the NAS or PC media server in your home, and it automatically discovers and indexes your videos, presents them as a poster wall, and enriches them with TMDB metadata. It adds detail pages with masonry audience reviews, LibVLC full-screen playback with multiple audio and subtitle tracks, resume playback, a floating mini-player, and fuzzy online subtitle search by title and season/episode. Everything works with a standard five-way TV remote.
+Lumia is a DLNA/DMP playback client for Android TV and TV boxes. **No account, no cloud, no transcoding**: connect it to the NAS or PC media server in your home, and it automatically discovers and indexes your videos, presents them as a poster wall, and enriches them with TMDB metadata. It adds detail pages with masonry audience reviews, LibVLC full-screen playback with multiple audio and subtitle tracks, resume playback, a floating mini-player, and fuzzy online subtitle search by title and season/episode. Everything works with a standard five-way TV remote.
 
 **The floating mini-player** is one of its most convenient touches: press Back during full-screen playback, and the video immediately tucks into a 16:9 mini-player in the bottom-right corner and keeps playing without interruption or reload. You can go back to the home poster wall, browse the media source tree, open detail pages, or adjust settings at the same time. The mini-player never steals focus or intercepts remote keys, and opening the same video again drops you seamlessly back into full screen.
 
 **Smart folder grouping** keeps the poster wall structured without feeling fragmented: videos are grouped by their parent directory, with the full folder path as the group title, and small folders with at most 4 videos are merged upward one level at a time until the group is large enough or reaches the top level.
 
-![CineNest home poster wall](docs/images/home-ui.png)
+![Lumia home poster wall](docs/images/home-ui.png)
 
 ### Highlights
 
@@ -225,14 +225,14 @@ CineNest is a DLNA/DMP playback client for Android TV and TV boxes. **No account
 - Left/Right on the detail page switches to the previous/next video in the same folder and refreshes metadata, backdrop, cover, and resume state together. Detail pages also work while the mini-player is playing.
 - **Poster screensaver**: after 5 minutes of inactivity on the first screen of a detail page, the app enters a screensaver that cycles through posters from the same group, switching randomly every minute without repeating within a round. Any key exits; OK plays the current video, Down opens reviews, and Back restores the originally opened video. It can be enabled or disabled in settings.
 
-![CineNest detail page](docs/images/detail.png)
+![Lumia detail page](docs/images/detail.png)
 
 #### Masonry audience reviews
 
 - Press Down on a detail page to open "Audience Reviews": a two-column masonry wall that aggregates reviews from Douban and Maoyan, deduplicates them by body text, and always shows full review text.
 - More reviews load incrementally as you approach the end, up to 60 reviews.
 
-![CineNest audience reviews](docs/images/reviews.png)
+![Lumia audience reviews](docs/images/reviews.png)
 
 #### Mini-player
 
@@ -371,4 +371,4 @@ Unit tests cover DLNA parsing and policies, subtitle parsing/ranking/archive ext
 - The LibVLC playback engine is used via dynamic linking under LGPL-2.1-or-later; see [docs/licenses.md](docs/licenses.md) for the third-party component list and compliance notes.
 - The app ships with no videos, subtitles, or covers. Please play only media you are legally entitled to access and comply with the terms of services such as OpenSubtitles.
 
-[Back to top](#cinenest--影巢)
+[Back to top](#lumia--流映)

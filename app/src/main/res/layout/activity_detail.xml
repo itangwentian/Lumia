@@ -55,17 +55,6 @@
         android:paddingEnd="50dp"
         android:paddingBottom="27dp">
 
-        <TextView
-            android:id="@+id/detail_brand"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="top|start"
-            android:fontFamily="sans-serif-medium"
-            android:letterSpacing="0.18"
-            android:text="@string/detail_brand"
-            android:textColor="@color/detail_brand_mint"
-            android:textSize="14sp" />
-
         <LinearLayout
             android:id="@+id/detail_info"
             android:layout_width="540dp"

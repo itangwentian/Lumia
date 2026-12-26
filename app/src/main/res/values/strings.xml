@@ -1,5 +1,7 @@
 <resources>
-    <string name="app_name">CineNest · 影巢</string>
+    <string name="app_name">Lumia · 流映</string>
+    <string name="home_brand_latin">Lumia</string>
+    <string name="home_brand_cn">流映</string>
     <string name="home_discovering">正在查找局域网媒体库</string>
     <string name="home_discovery_timeout">未发现可用的媒体服务器</string>
     <string name="home_rescan">重新扫描</string>
@@ -123,6 +125,11 @@
     <string name="settings_poster_screensaver_off">关闭</string>
     <string name="settings_poster_screensaver_hint">开启后，停留在影视详情页首屏超过 5 分钟无操作会进入海报屏保，同分组下每 1 分钟随机切换一部影视；按任意键退出。</string>
     <string name="settings_poster_screensaver_saved">海报屏保设置已更新</string>
+    <string name="settings_home_backdrop">主页预览影视海报</string>
+    <string name="settings_home_backdrop_on">开启</string>
+    <string name="settings_home_backdrop_off">关闭</string>
+    <string name="settings_home_backdrop_hint">开启后，主界面当前选中的视频有 TMDB 横版海报时，以模糊虚化后的海报作为主页背景；否则使用默认背景。</string>
+    <string name="settings_home_backdrop_saved">主页预览影视海报设置已更新</string>
     <string name="settings_tmdb_attribution">本应用使用 TMDB API 与 TMDB 提供的影视资料及图片，但未经 TMDB 认可或认证。\nThis product uses the TMDB API but is not endorsed or certified by TMDB.</string>
     <string name="settings_tmdb_logo_desc">TMDB Logo</string>
     <string name="settings_author">作者：唐闻天</string>
@@ -163,7 +170,7 @@
     <string name="manual_match_empty">未找到匹配的影片，已保留原有内容</string>
     <string name="manual_match_failed_keep">更新失败，已保留原有内容</string>
     <string name="manual_cover_failed_meta_updated">影视信息已更新，封面获取失败，已保留原封面</string>
-    <string name="detail_brand">CINENEST</string>
+    <string name="detail_brand">LUMIA</string>
     <string name="detail_play_movie">▶　播放电影</string>
     <string name="detail_continue_play">▶　继续播放</string>
     <string name="detail_cast_label">主演</string>

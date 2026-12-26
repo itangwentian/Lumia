@@ -5,6 +5,7 @@ import androidx.activity.addCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import android.annotation.SuppressLint
 import android.app.Dialog
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -33,6 +34,7 @@ import com.dlna.tvplayer.ui.detail.DetailActivity
 import com.dlna.tvplayer.ui.home.ContinueAdapter
 import com.dlna.tvplayer.ui.home.CoverQuery
 import com.dlna.tvplayer.ui.home.HomeAdapter
+import com.dlna.tvplayer.ui.home.HomeBackdrop
 import com.dlna.tvplayer.ui.home.HomeEvent
 import com.dlna.tvplayer.ui.home.HomeListItem
 import com.dlna.tvplayer.ui.home.HomeListBuilder
@@ -89,6 +91,10 @@ class MainActivity : ComponentActivity() {
     private var buildGeneration = 0
     private var buildingList = false
     private val pendingPatches = ArrayList<HomeListPatch>()
+    /** 首页选中影片的模糊背景：只保留最新焦点请求，旧加载任务在切换焦点时取消。 */
+    private var backdropJob: Job? = null
+    private var backdropToken = 0
+    private var loadedBackdropUrl: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -169,6 +175,7 @@ class MainActivity : ComponentActivity() {
                 return "${v.javaClass.simpleName} pos=$pos span=${lp?.spanIndex}/${lp?.spanSize} top=${direct.top}"
             }
             android.util.Log.i("FocusDbg", "globalFocus old=${info(old)} new=${info(new)}")
+            updateBackdropForFocusedMedia()
         }
     }
 
@@ -571,14 +578,93 @@ class MainActivity : ComponentActivity() {
     /** 局部补丁：只刷新对应海报/标题，不重建整张列表；列表正在后台装配时先排队。 */
     private fun onPatch(patch: HomeListPatch) {
         when (patch) {
-            is HomeListPatch.MetaVersions -> patch.updates.keys.forEach { posterLoader.invalidate(it) }
-            is HomeListPatch.Covers -> Unit
+            is HomeListPatch.MetaVersions -> {
+                patch.updates.keys.forEach { posterLoader.invalidate(it) }
+                val focusedKey = focusedMedia()?.let { viewModel.requestFor(it)?.cacheKey }
+                if (focusedKey != null && focusedKey in patch.updates) updateBackdropForFocusedMedia()
+            }
+            is HomeListPatch.Covers -> {
+                val focusedId = focusedMedia()?.id
+                if (focusedId != null && focusedId in patch.updates) updateBackdropForFocusedMedia()
+            }
         }
         if (buildingList) {
             pendingPatches += patch
             return
         }
         homeAdapter.applyPatch(patch)
+    }
+
+    /**
+     * 刷新当前选中影片的首页背景：有元数据横版海报（TMDB backdrop）时展示模糊虚化后的版本，
+     * 没有海报或仅有本地截帧封面时回退到应用默认背景。元数据可能从磁盘读取，全部在后台完成。
+     */
+    private fun updateBackdropForFocusedMedia() {
+        if (!container.settings.homeBackdropEnabled) {
+            resetBackdrop()
+            return
+        }
+        val request = focusedMedia()?.let { viewModel.requestFor(it) }
+        if (request == null) {
+            resetBackdrop()
+            return
+        }
+        backdropToken++
+        val token = backdropToken
+        backdropJob?.cancel()
+        backdropJob = uiScope.launch {
+            val url = withContext(Dispatchers.IO) {
+                runCatching { HomeBackdrop.backdropUrl(container.mediaMetadata.peek(request)) }.getOrNull()
+            }
+            if (token != backdropToken) return@launch
+            if (url == null) {
+                clearBackdrop()
+                return@launch
+            }
+            if (url == loadedBackdropUrl && binding.homeBackground.drawable != null) return@launch
+            // 新海报加载完成前保留旧背景，避免先清空露出默认背景再淡入造成闪烁。
+            val bitmap = withContext(Dispatchers.IO) {
+                posterLoader.load(url, BACKDROP_LOAD_W, BACKDROP_LOAD_H, BACKDROP_PRIORITY)
+            }
+            if (token != backdropToken) return@launch
+            val blurred = bitmap?.let { source ->
+                withContext(Dispatchers.Default) {
+                    runCatching { HomeBackdrop.blur(source) }.getOrNull()
+                }
+            }
+            if (token != backdropToken) return@launch
+            if (blurred == null) clearBackdrop() else showBackdrop(blurred, url)
+        }
+    }
+
+    private fun resetBackdrop() {
+        backdropToken++
+        backdropJob?.cancel()
+        backdropJob = null
+        clearBackdrop()
+    }
+
+    private fun clearBackdrop() {
+        loadedBackdropUrl = null
+        val view = binding.homeBackground
+        view.animate().cancel()
+        view.setImageDrawable(null)
+        view.alpha = 1f
+    }
+
+    private fun showBackdrop(bitmap: Bitmap, url: String) {
+        loadedBackdropUrl = url
+        val view = binding.homeBackground
+        view.animate().cancel()
+        val replacing = view.drawable != null
+        view.setImageBitmap(bitmap)
+        if (replacing) {
+            // 已有背景时直接替换，避免清空透明度淡入时透出默认背景。
+            view.alpha = BACKDROP_IMAGE_ALPHA
+        } else {
+            view.alpha = 0f
+            view.animate().alpha(BACKDROP_IMAGE_ALPHA).setDuration(BACKDROP_FADE_MS).start()
+        }
     }
 
     private fun observeEvents() {
@@ -783,6 +869,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         miniPlayerHost.onResume()
         viewModel.onForeground()
+        // 从设置页返回时开关可能变化，立即应用或恢复默认背景。
+        updateBackdropForFocusedMedia()
     }
 
     override fun onPause() {
@@ -849,5 +937,13 @@ class MainActivity : ComponentActivity() {
 
         /** 详情页返回定位目标海报时等待其布局完成的最大逐帧重试次数。 */
         const val FOCUS_POSITION_ATTEMPTS = 12
+
+        /** 首页选中影片背景：按缩小尺寸解码后模糊，避免整屏大图模糊的计算与内存开销。 */
+        const val BACKDROP_LOAD_W = 480
+        const val BACKDROP_LOAD_H = 270
+        const val BACKDROP_PRIORITY = 1_000_000L
+        const val BACKDROP_FADE_MS = 300L
+        /** 背景图整体透明度：压低存在感，避免抢过前景海报与文字。 */
+        const val BACKDROP_IMAGE_ALPHA = 0.45f
     }
 }

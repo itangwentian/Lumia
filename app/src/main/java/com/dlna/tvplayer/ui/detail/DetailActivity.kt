@@ -3,13 +3,11 @@ package com.dlna.tvplayer.ui.detail
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.TransitionDrawable
 import android.os.Build
 import android.os.Bundle
 import android.text.Spannable
-import android.text.SpannableString
 import android.text.SpannableStringBuilder
 import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
@@ -155,7 +153,6 @@ class DetailActivity : ComponentActivity() {
             intent.getStringExtra(EXTRA_CACHE_KEY)?.startsWith("adult:") == true,
         )
 
-        initBrand()
         renderTitle(null)
         updatePlayPrompt()
         binding.detailRoot.setOnClickListener { playCurrent() }
@@ -889,39 +886,7 @@ class DetailActivity : ComponentActivity() {
     }
 
     private fun renderReviewHeader() {
-        val text = SpannableStringBuilder()
-        val brand = getString(R.string.detail_brand)
-        val cineEnd = minOf(4, brand.length)
-        text.append(brand)
-        text.setSpan(
-            ForegroundColorSpan(color(R.color.detail_brand_mint)),
-            0,
-            cineEnd,
-            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
-        )
-        text.setSpan(
-            ForegroundColorSpan(Color.WHITE),
-            cineEnd,
-            brand.length,
-            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
-        )
-        val slashStart = text.length
-        text.append("　/　")
-        text.setSpan(
-            ForegroundColorSpan(color(R.color.detail_text_secondary)),
-            slashStart,
-            text.length,
-            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
-        )
-        val titleStart = text.length
-        text.append(displayTitle)
-        text.setSpan(
-            ForegroundColorSpan(color(R.color.detail_text_primary)),
-            titleStart,
-            text.length,
-            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
-        )
-        binding.reviewBrand.text = text
+        binding.reviewBrand.text = displayTitle
     }
 
     /** 两列瀑布流：所有影评按索引交替分到左右列，纵向滚动查看，不再翻页。 */
@@ -1341,25 +1306,6 @@ class DetailActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun initBrand() {
-        val brand = getString(R.string.detail_brand)
-        val text = SpannableString(brand)
-        val cineEnd = minOf(4, brand.length)
-        text.setSpan(
-            ForegroundColorSpan(color(R.color.detail_brand_mint)),
-            0,
-            cineEnd,
-            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
-        )
-        text.setSpan(
-            ForegroundColorSpan(Color.WHITE),
-            cineEnd,
-            brand.length,
-            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
-        )
-        binding.detailBrand.text = text
-    }
-
     private fun applyImmersiveMode() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1416,7 +1362,6 @@ class DetailActivity : ComponentActivity() {
      */
     private fun applyDesignMetrics() {
         binding.detailScreen.setPadding(px(100), px(64), px(100), px(54))
-        setTextSize(binding.detailBrand, 28)
         binding.detailInfo.layoutParams = binding.detailInfo.layoutParams.apply { width = px(1080) }
         binding.detailPoster.layoutParams = (binding.detailPoster.layoutParams as ViewGroup.MarginLayoutParams).apply {
             width = px(520)

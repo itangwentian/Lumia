@@ -916,7 +916,7 @@ class TmdbMetadataFetcher(
     companion object {
         const val API_BASE_URL = "https://api.tmdb.org/3"
         const val FALLBACK_API_BASE_URL = "https://api.themoviedb.org/3"
-        private const val USER_AGENT = "CineNest/1.0 (Android TV)"
+        private const val USER_AGENT = "Lumia/1.0 (Android TV)"
         private const val MAX_SEARCH_QUERIES = 3
         private const val MAX_SEARCH_CANDIDATES = 6
         private const val MAX_DETAIL_ATTEMPTS = 3
