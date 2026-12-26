@@ -30,6 +30,7 @@ Lumia（应用内显示名「Lumia · 流映」）是一个为 Android TV 与电
 #### 海报墙与优雅分组
 
 - 首页为单个纵向 `RecyclerView`（6 列 2:3 海报），顶部「继续观看」横向卡片，其后按影片所在目录分组，标题显示完整目录路径（各级目录名以 `" - "` 拼接）。
+- **主页预览影视海报**：主界面当前选中的影片有 TMDB 横版海报时，以缩小后多次模糊再放大铺满的虚化海报作为主页背景，跟随焦点切换；无横版海报时使用默认背景。可在设置中开启 / 关闭。
 - 视频数不超过 4 个的小目录自动逐级向上合并，避免碎片化分组；组顺序按影片首次出现，组内按文件名自然升序，同一影片只出现一次。
 - 封面优先使用 DLNA 提供的 `albumArtURI`；缺失时按清洗后的片名与年份检索豆瓣、猫眼、爱奇艺、B 站、优酷等站点封面，多站评分后仅下载达标的 HTTPS 海报，失败则显示带片名、年份、分辨率的本地占位卡。
 - 元数据与封面缓存持久化：抓取失败不会删除或覆盖已有资料，重新扫描媒体库或手动更新也不清空已抓取成果；同一影片连续 50 次未匹配才回收缓存，任一来源匹配成功立即归零计数。
@@ -211,6 +212,7 @@ Lumia is a DLNA/DMP playback client for Android TV and TV boxes. **No account, n
 #### Poster wall and smart grouping
 
 - The home screen is a single vertical `RecyclerView` (6 columns of 2:3 posters): a horizontal "Continue Watching" row on top, followed by groups based on each video's directory, with the full folder path as the title (levels joined by `" - "`).
+- **Home backdrop preview**: when the currently focused video on the home screen has a TMDB landscape backdrop, a blurred version (downscaled, blurred in several passes, then scaled up to fill) is shown as the home background and follows focus changes; otherwise the default background is used. It can be enabled or disabled in settings.
 - Folders with 4 or fewer videos are merged upward level by level to avoid fragmented groups. Groups keep the order in which their videos first appear, and videos inside a group are sorted by natural filename order without duplicates.
 - Covers prefer the `albumArtURI` provided by DLNA. When missing, the app searches Douban, Maoyan, iQiyi, Bilibili, Youku, and other sites using the cleaned title and year, scores candidates across sites, and only downloads HTTPS posters above the threshold; otherwise it shows a local placeholder card with title, year, and resolution.
 - Metadata and cover caches are persistent: failed fetches never delete or overwrite existing data, and rescanning or manually refreshing keeps what has already been fetched. A cache entry is only reclaimed after 50 consecutive misses for the same video, and any successful match resets the counter to zero.
