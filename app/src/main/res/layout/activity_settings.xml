@@ -195,6 +195,7 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="28dp"
             android:orientation="horizontal">
 
             <Button
@@ -285,6 +286,49 @@
 
     </LinearLayout>
     </ScrollView>
+    </LinearLayout>
+
+    <!-- 右上角品牌标识：与主界面左上角保持同一套图标与名称 -->
+    <LinearLayout
+        android:id="@+id/settings_brand"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="@dimen/safe_margin_vertical"
+        android:layout_marginEnd="@dimen/safe_margin_horizontal"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:adjustViewBounds="true"
+            android:contentDescription="@null"
+            android:scaleType="fitCenter"
+            android:src="@drawable/brand_logo" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="10dp"
+            android:includeFontPadding="false"
+            android:text="@string/home_brand_latin"
+            android:textColor="@color/text_primary"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <Space
+            android:layout_width="6dp"
+            android:layout_height="1dp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:includeFontPadding="false"
+            android:letterSpacing="0.04"
+            android:text="@string/home_brand_cn"
+            android:textColor="@color/text_primary"
+            android:textSize="21sp" />
     </LinearLayout>
 
     <include

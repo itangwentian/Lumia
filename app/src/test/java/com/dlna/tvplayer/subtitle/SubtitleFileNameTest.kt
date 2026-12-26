@@ -7,6 +7,23 @@ import org.junit.Test
 class SubtitleFileNameTest {
 
     @Test
+    fun `单集标题不混入剧名或年份且保留发布标签`() {
+        val query = SubtitleFileName.parse("Example.Show.S03E07.Return.to.1999.1080p.BluRay.mkv")
+        assertEquals("Example Show", query.title)
+        assertTrue(query.aliases.isEmpty())
+        assertEquals(null, query.year)
+        assertEquals(3, query.season)
+        assertEquals(7, query.episode)
+        assertTrue("1080p" in query.releaseTags)
+        assertTrue("bluray" in query.releaseTags)
+    }
+
+    @Test
+    fun `季集号在开头时保留后置剧名`() {
+        assertEquals("Example Show", SubtitleFileName.parse("S01E02.Example.Show.mkv").title)
+    }
+
+    @Test
     fun `中英混合剧集提取别名与季集`() {
         val query = SubtitleFileName.parse("绝命毒师.Breaking.Bad.S02E03.1080p.mkv")
         assertEquals("绝命毒师", query.title)

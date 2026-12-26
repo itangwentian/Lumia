@@ -61,13 +61,37 @@ class MediaStoreScanIsolationTest {
     }
 
     @Test
-    fun `v8 升级到 v9 新增计数表且既有封面数据不受影响`() {
+    fun `v8 升级到当前版本新增计数表与横版封面字段且既有封面数据不受影响`() {
         val helper = MediaDatabase(context)
         database = helper
         val upgraded = helper.writableDatabase
         db = upgraded
-        // 模拟 v8 状态：不存在未命中计数表，但已保存的封面与失败记录存在。
+        // 模拟 v8 状态：封面表尚无 v10 的横版图与整帧签名字段，也不存在未命中计数表。
         upgraded.execSQL("DROP TABLE IF EXISTS ${MediaSchema.TABLE_CACHE_MISSES}")
+        upgraded.execSQL("DROP TABLE IF EXISTS ${MediaSchema.TABLE_COVERS}")
+        upgraded.execSQL(
+            """
+            CREATE TABLE ${MediaSchema.TABLE_COVERS} (
+                media_key TEXT PRIMARY KEY,
+                file_name TEXT NOT NULL,
+                source TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                sample_position_ms INTEGER,
+                device_udn TEXT,
+                object_id TEXT,
+                dir_path TEXT,
+                media_file_name TEXT,
+                size_bytes INTEGER,
+                duration_ms INTEGER,
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+        upgraded.execSQL(
+            "CREATE INDEX idx_covers_device_file ON ${MediaSchema.TABLE_COVERS}(device_udn, media_file_name)",
+        )
         seedCover(mediaKey = "url:http://host/v1.mkv", fileName = "v1.jpg")
         upgraded.insertOrThrow(
             MediaSchema.TABLE_COVER_FAILURES,
@@ -79,7 +103,7 @@ class MediaStoreScanIsolationTest {
             },
         )
 
-        helper.onUpgrade(upgraded, 8, 9)
+        helper.onUpgrade(upgraded, 8, MediaSchema.VERSION)
 
         assertEquals(1, countRows(MediaSchema.TABLE_COVERS))
         assertEquals(1, countRows(MediaSchema.TABLE_COVER_FAILURES))
@@ -89,7 +113,17 @@ class MediaStoreScanIsolationTest {
         ).use { cursor -> cursor.moveToFirst() }
         assertTrue(tableExists)
         assertEquals(0, countRows(MediaSchema.TABLE_CACHE_MISSES))
+        val coverColumns = tableColumns(MediaSchema.TABLE_COVERS)
+        assertTrue("landscape_file_name" in coverColumns)
+        assertTrue("frame_signature" in coverColumns)
     }
+
+    private fun tableColumns(table: String): Set<String> =
+        db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+            buildSet {
+                while (cursor.moveToNext()) add(cursor.getString(1))
+            }
+        }
 
     private fun seedDevice(): Long {
         val values = ContentValues().apply {

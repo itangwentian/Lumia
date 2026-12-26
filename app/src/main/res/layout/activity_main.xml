@@ -35,15 +35,16 @@
 
                 <ImageView
                     android:layout_width="wrap_content"
-                    android:layout_height="40dp"
+                    android:layout_height="32dp"
                     android:adjustViewBounds="true"
                     android:contentDescription="@null"
+                    android:scaleType="fitCenter"
                     android:src="@drawable/brand_logo" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="10dp"
+                    android:layout_marginStart="12dp"
                     android:includeFontPadding="false"
                     android:text="@string/home_brand_latin"
                     android:textColor="@color/text_primary"

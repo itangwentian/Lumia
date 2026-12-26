@@ -87,10 +87,15 @@ object SubtitleFileName {
         var season: Int? = null
         var episode: Int? = null
 
+        var titleEnd = Int.MAX_VALUE
         SEASON_EPISODE.find(flat)?.let { match ->
             season = match.groupValues[1].toIntOrNull()
             episode = match.groupValues[2].toIntOrNull()
-            flat = flat.removeRange(match.range)
+            // 剧名 SxxExx 单集名：只用前缀匹配剧名和年份，后缀仍需提取发布标签。
+            // 季集号位于开头时保留原有的后置片名解析。
+            val prefix = flat.substring(0, match.range.first).trim()
+            if (prefix.isNotEmpty()) titleEnd = prefix.count { it == ' ' } + 1
+            flat = flat.replaceRange(match.range, " ")
         } ?: CHINESE_EPISODE.find(flat)?.let { match ->
             episode = match.groupValues[1].toIntOrNull()
             flat = flat.removeRange(match.range)
@@ -107,7 +112,7 @@ object SubtitleFileName {
 
         val tokens = flat.split(' ').filter { it.isNotBlank() }
         var year: Int? = null
-        val yearIndexes = tokens.indices.filter { YEAR_TOKEN.matches(tokens[it]) }
+        val yearIndexes = tokens.indices.filter { it < titleEnd && YEAR_TOKEN.matches(tokens[it]) }
         // 年份词必须出现在其他内容之后，避免把 1917、2001 这类数字片名当成发行年份。
         if (tokens.size > 1) {
             val index = yearIndexes.lastOrNull()
@@ -143,7 +148,7 @@ object SubtitleFileName {
                 i++
                 continue
             }
-            if (!releaseSection) titleTokens += token
+            if (!releaseSection && i < titleEnd) titleTokens += token
             i++
         }
 

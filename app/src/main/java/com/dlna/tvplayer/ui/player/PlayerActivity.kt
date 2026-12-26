@@ -1358,7 +1358,8 @@ class PlayerActivity : ComponentActivity() {
             closeSubtitlePanel()
         } else if (playlistVisible) {
             closePlaylist()
-        } else if (controlsVisible) {
+        } else if (controlsVisible && session.state.value.playerState != PlayerState.Paused) {
+            // 暂停时控制栏常显，返回键直接进入小窗，避免被“隐藏控制栏”吞掉一次返回。
             hideControls()
         } else if (session.enterMini()) {
             finish()
