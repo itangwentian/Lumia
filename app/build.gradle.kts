@@ -100,6 +100,64 @@ android {
     }
 }
 
+
+private fun ByteArray.indexOfBytes(pattern: ByteArray): Int {
+    if (pattern.isEmpty() || pattern.size > size) return -1
+    outer@ for (i in 0..size - pattern.size) {
+        for (j in pattern.indices) {
+            if (this[i + j] != pattern[j]) continue@outer
+        }
+        return i
+    }
+    return -1
+}
+
+private fun String.hexToBytes(): ByteArray =
+    chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+/**
+ * 修复 libvlc 3.7.8 armeabi-v7a 内置 NEON 声道下混系数错误。
+ *
+ * VLC 3.0.x 的 simple_neon 在 5.1/7.1 下混为立体声时，把前置声道乘了 0.5、环绕乘了 0.33/0.25，
+ * 却把中置声道按 1.0 直接相加（C 参考实现为前置 1.0、中置与 5.1 环绕 0.7071、7.1 环绕 0.25），
+ * 导致人声（中置）过重、声场塌缩发糊。arm64-v8a 走 C 实现没有该问题，只修 armeabi-v7a。
+ *
+ * 5.1：把常量改为 [1,1,0.7071,0.7071]，中置相加指令由 vadd 改为 vmla（乘以 d1 中的 0.7071）。
+ * 7.1：常量改为 [1,1,0.25,0.25]；重写函数体，用 VLD1 全通道广播加载中置并顺带前移指针，
+ *      从函数末尾内嵌的 0.7071 常量做标量 VMLA，指令数不变且函数长度保持不变。
+ */
+private fun patchArmv7NeonDownmix(bytes: ByteArray) {
+    val orig7xConst = "0000003f0000003f0000803e0000803e".hexToBytes()
+    val new7xConst = "0000803f0000803f0000803e0000803e".hexToBytes()
+    val orig7xCode = ("10402de91c404fe28f0a24f48d4a21f4504d04f38d6721f4116d06f3054d04f2064d04f2" +
+        "007a91ed077cb4f3000033e30410810208108112074d04f28d4700f4012052e2f0ffff1a1080bde8").hexToBytes()
+    val new7xCode = ("10402de91c404fe28f0a24f48d4a21f4504d04f38d6721f4116d06f3054d04f2064d04f2" +
+        "8d7ca1f4068a9fed000053e3041081124841a7f28d4700f4012052e2f1ffff1a1080bde8f304353f").hexToBytes()
+    val idx7x = bytes.indexOfBytes(orig7xCode)
+    check(idx7x >= 0) { "未找到 armeabi-v7a 7.1 下混 NEON 函数，无法应用音频下混补丁" }
+    val const7x = idx7x - orig7xConst.size
+    check(const7x >= 0 && bytes.copyOfRange(const7x, idx7x).contentEquals(orig7xConst)) {
+        "armeabi-v7a 7.1 下混 NEON 常量与预期不符，无法安全应用音频下混补丁"
+    }
+    new7xConst.copyInto(bytes, const7x)
+    new7xCode.copyInto(bytes, idx7x)
+
+    val orig5xConst = "0000003f0000003fc3f5a83ec3f5a83e".hexToBytes()
+    val new5xConst = "0000803f0000803ff304353ff304353f".hexToBytes()
+    val orig5xCode = ("10402de91c404fe28f0a24f48d2a21f4004a91ed044cb4f3000033e30410810208108112" +
+        "502d02f3032d02f2042d02f28d2700f4012052e2f3ffff1a1080bde8").hexToBytes()
+    val new5xCode = ("10402de91c404fe28f0a24f48d2a21f4004a91ed044cb4f3000033e30410810208108112" +
+        "502d02f3032d02f2112d04f28d2700f4012052e2f3ffff1a1080bde8").hexToBytes()
+    val idx5x = bytes.indexOfBytes(orig5xCode)
+    check(idx5x >= 0) { "未找到 armeabi-v7a 5.1 下混 NEON 函数，无法应用音频下混补丁" }
+    val const5x = idx5x - orig5xConst.size
+    check(const5x >= 0 && bytes.copyOfRange(const5x, idx5x).contentEquals(orig5xConst)) {
+        "armeabi-v7a 5.1 下混 NEON 常量与预期不符，无法安全应用音频下混补丁"
+    }
+    new5xConst.copyInto(bytes, const5x)
+    new5xCode.copyInto(bytes, idx5x)
+}
+
 // LibVLC 3.7.8 的 MediaCodec_GetName 只把 SPS 里的 profile（Hi10P=High10）与解码器声明的
 // profileLevels 比对；Amlogic 硬解 OMX.amlogic.avc.decoder.awesome 未声明 High10，但实际可解
 // （系统原生播放器即走该解码器），LibVLC 会因此跳过硬解回退到软解，造成卡顿与花屏。
@@ -149,6 +207,9 @@ val patchLibVlcAar by tasks.registering {
                         }
                         if (matches != 1) error("${entry.name} 中 '$lumeName' 出现 $matches 次，无法安全打补丁")
                         System.arraycopy(amlogicBytes, 0, bytes, matchedAt, amlogicBytes.size)
+                    }
+                    if (entry.name == "jni/armeabi-v7a/libvlc.so") {
+                        patchArmv7NeonDownmix(bytes)
                     }
                     out.putNextEntry(ZipEntry(entry.name).apply { time = entry.time })
                     out.write(bytes)

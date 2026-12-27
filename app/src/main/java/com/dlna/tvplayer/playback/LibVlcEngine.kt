@@ -13,7 +13,6 @@ import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.interfaces.IMedia
 import org.videolan.libvlc.util.VLCVideoLayout
-import java.io.File
 import com.dlna.tvplayer.playback.color.EngineId
 
 /**
@@ -41,45 +40,30 @@ class LibVlcEngine(
 
     private companion object {
         /**
-         * 多声道下混方案：使用默认的 "stereo" 输出设备，并通过 `--stereo-mode=6`（Headphones）让
-         * VLC core 在滤镜链中自动插入 spatialaudio 的 binauralizer，把 5.1/7.1 按 HRTF 渲染为 2ch。
+         * 多声道下混方案：使用默认的 "stereo" 输出设备，并显式指定 `--stereo-mode=1`（Stereo），
+         * 由 VLC core 通过 simple 声道混合器把 5.1/7.1 下混为标准 2ch 立体声。
          *
-         * 不能依赖另外两条路径：
-         * - 默认 stereo 设备的内置 simple 混音器在 3.7.8 armeabi-v7a 上 NEON 系数异常（中心声道 1.0、
-         *   前置仅 0.5），下混声场塌缩、人声过重发糊；
-         * - 强制 "pcm" 设备把 7.1 PCM 交给 Android 后，系统的固定系数下混（环绕与前置同增益相加、
-         *   LFE 以 0.707 混入）会让环绕/混响过强，声音混浊。
+         * 不使用 `--stereo-mode=6`（Headphones）的 HRTF 双耳渲染：双耳渲染只适合耳机，
+         * 经 HDMI ARC 输出到电视/回音壁等外放设备时，中置人声会被空间化处理得发虚、发糊。
+         * VLC 3.7.8 armeabi-v7a 的 simple NEON 下混系数有误（中置 1.0、前置 0.5），
+         * 构建期已在 patchArmv7NeonDownmix 中修正为与 C 参考实现一致；arm64 直接使用 C 实现。
          *
-         * 2ch 立体声内容不会触发 binauralizer，保持原样输出。
+         * 2ch 立体声内容不会触发下混，保持原样输出。
          */
-        const val STEREO_MODE_HEADPHONES = 6
-        const val MICROS_PER_MS = 1000L
+        const val STEREO_MODE_STEREO = 1
 
         /** 输出视图重建后等待 Surface 完成切换，再触发暂停帧刷新。 */
         const val PAUSED_FRAME_REFRESH_DELAY_MS = 120L
 
-        /** libvlc-all AAR 自带的 HRTF 文件；应用默认数据目录无法定位到它，需要复制到私有目录后显式指定。 */
-        const val HRTF_ASSET_PATH = "hrtfs/dodeca_and_7channel_3DSL_HRTF.sofa"
-        const val HRTF_FILE_NAME = "dodeca_and_7channel_3DSL_HRTF.sofa"
+        const val MICROS_PER_MS = 1000L
 
-        fun createLibVlc(context: Context): LibVLC {
-            val options = mutableListOf(
-                "--stereo-mode=$STEREO_MODE_HEADPHONES",
+        fun createLibVlc(context: Context): LibVLC = LibVLC(
+            context,
+            mutableListOf(
+                "--stereo-mode=$STEREO_MODE_STEREO",
                 "--verbose=2",
-            )
-            prepareHrtfFile(context)?.let { options += "--hrtf-file=$it" }
-            return LibVLC(context, options)
-        }
-
-        private fun prepareHrtfFile(context: Context): String? = runCatching {
-            val target = File(context.filesDir, HRTF_FILE_NAME)
-            if (!target.exists() || target.length() == 0L) {
-                context.assets.open(HRTF_ASSET_PATH).use { input ->
-                    target.outputStream().use { output -> input.copyTo(output) }
-                }
-            }
-            target.absolutePath
-        }.getOrNull()
+            ),
+        )
     }
 
     private val appContext = context.applicationContext
