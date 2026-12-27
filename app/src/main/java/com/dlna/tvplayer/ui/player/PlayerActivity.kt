@@ -59,7 +59,7 @@ import java.io.File
  * 有续播进度时提示“按左，从头播放”，5 秒内按左键立即从头播放。
  *
  * 页面不持有引擎，仅渲染应用级 [PlaybackSession] 的状态并转发操作；
- * 底部仅保留进度条与时间；按下键横向展示同分组其他可播放视频，菜单键打开字幕与音轨面板；
+ * 底部仅保留进度条与时间；按下键横向展示同分组可播放视频并默认选中当前播放项，菜单键打开字幕与音轨面板；
  * 返回键在面板/播放列表与控制栏均关闭时切换为小窗并关闭页面。
  */
 class PlayerActivity : ComponentActivity() {
@@ -860,10 +860,10 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun loadPlaylistItems(mediaId: Long): List<StoredMedia> {
+    private suspend fun loadPlaylistItems(currentId: Long): List<StoredMedia> {
         val mediaStore = (application as TvPlayerApp).container.mediaStore
         return withContext(Dispatchers.IO) {
-            HomeListBuilder.groupVideosOf(mediaStore, mediaId).filter { it.id != mediaId }
+            HomeListBuilder.groupVideosOf(mediaStore, currentId)
         }
     }
 
@@ -872,10 +872,11 @@ class PlayerActivity : ComponentActivity() {
         controlsVisible = false
         binding.playerTop.visibility = View.GONE
         binding.playerControls.visibility = View.GONE
-        playlistAdapter.submit(items)
+        val currentIndex = items.indexOfFirst { it.id == mediaId }.coerceAtLeast(0)
+        playlistAdapter.submit(items, currentId = mediaId)
         binding.playerPlaylist.visibility = View.VISIBLE
-        binding.playerPlaylistList.scrollToPosition(0)
-        binding.playerPlaylistList.post { focusPlaylistItem(0) }
+        binding.playerPlaylistList.scrollToPosition(currentIndex)
+        binding.playerPlaylistList.post { focusPlaylistItem(currentIndex) }
     }
 
     private fun focusPlaylistItem(position: Int, attempt: Int = 0) {
@@ -946,11 +947,13 @@ class PlayerActivity : ComponentActivity() {
     ) : RecyclerView.Adapter<PlaylistAdapter.Holder>() {
 
         private val items = mutableListOf<StoredMedia>()
+        private var currentId: Long = 0L
 
         @SuppressLint("NotifyDataSetChanged")
-        fun submit(newItems: List<StoredMedia>) {
+        fun submit(newItems: List<StoredMedia>, currentId: Long) {
             items.clear()
             items.addAll(newItems)
+            this.currentId = currentId
             notifyDataSetChanged()
         }
 
@@ -961,7 +964,10 @@ class PlayerActivity : ComponentActivity() {
             return Holder(posterLoader, titleResolver, scope, onClick, coverResolver, view)
         }
 
-        override fun onBindViewHolder(holder: Holder, position: Int) = holder.bind(items[position])
+        override fun onBindViewHolder(holder: Holder, position: Int) {
+            val media = items[position]
+            holder.bind(media, isCurrent = media.id == currentId)
+        }
 
         override fun onViewRecycled(holder: Holder) {
             holder.cancel()
@@ -979,11 +985,13 @@ class PlayerActivity : ComponentActivity() {
             private val title: TextView = view.findViewById(R.id.playlist_card_title)
             private val file: TextView = view.findViewById(R.id.playlist_card_file)
             private val meta: TextView = view.findViewById(R.id.playlist_card_meta)
+            private val currentBadge: TextView = view.findViewById(R.id.playlist_card_current)
             private var loadedKey: String? = null
             private var loadJob: Job? = null
 
-            fun bind(media: StoredMedia) {
+            fun bind(media: StoredMedia, isCurrent: Boolean) {
                 meta.text = MediaFormat.metaLine(media.date, media.durationMs, media.resolution)
+                currentBadge.visibility = if (isCurrent) View.VISIBLE else View.GONE
                 itemView.setOnClickListener { onClick(media) }
                 val key = "${media.id}|${media.albumArtUrl.orEmpty()}|${media.title}"
                 if (key == loadedKey) return
