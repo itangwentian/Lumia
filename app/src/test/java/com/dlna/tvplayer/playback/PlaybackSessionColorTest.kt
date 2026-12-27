@@ -155,6 +155,9 @@ class PlaybackSessionColorTest {
         var failProbe = false
         var variants: List<CompatibleVariant> = emptyList()
         var resolveTransform: ((PlaybackMediaSnapshot, ColorOutputMode) -> ColorResolution?)? = null
+        val disabledSubtitles = mutableListOf<Long>()
+        val updatedOffsets = mutableListOf<Pair<Long, Long>>()
+        var subtitleBinding: SubtitleBinding? = null
 
         override fun createEngine(): PlayerEngine {
             val engine = FakeEngine()
@@ -168,11 +171,15 @@ class PlaybackSessionColorTest {
 
         override suspend fun saveProgress(mediaId: Long, positionMs: Long, durationMs: Long) = Unit
 
-        override suspend fun updateSubtitleOffset(mediaId: Long, offsetMs: Long) = Unit
+        override suspend fun updateSubtitleOffset(mediaId: Long, offsetMs: Long) {
+            updatedOffsets += mediaId to offsetMs
+        }
 
-        override suspend fun disableSubtitle(mediaId: Long) = Unit
+        override suspend fun disableSubtitle(mediaId: Long) {
+            disabledSubtitles += mediaId
+        }
 
-        override suspend fun findSubtitleBinding(mediaId: Long): SubtitleBinding? = null
+        override suspend fun findSubtitleBinding(mediaId: Long): SubtitleBinding? = subtitleBinding
 
         override suspend fun resolveColor(
             snapshot: PlaybackMediaSnapshot,
@@ -701,6 +708,178 @@ class PlaybackSessionColorTest {
         assertEquals(2, deps.resolveCalls.size)
         assertEquals(ColorOutputMode.FORCE_SDR, deps.resolveCalls[1].second)
         assertTrue(messages.count { it == ColorPathResolver.FALLBACK_MESSAGE } >= 2)
+    }
+
+    // ---------- 已下载字幕文件丢失 ----------
+
+    private fun binding(
+        mediaId: Long = 1L,
+        url: String = "http://example.com/$mediaId.mp4",
+        path: String?,
+        enabled: Boolean = true,
+        offsetMs: Long = 0L,
+    ) = SubtitleBinding(
+        mediaKey = "url:$url",
+        mediaId = mediaId,
+        provider = "opensubtitles",
+        subtitleFileId = "file-$mediaId",
+        language = "zh-cn",
+        displayName = "中文字幕.srt",
+        storagePath = path,
+        offsetMs = offsetMs,
+        enabled = enabled,
+        updatedAt = 100L,
+    )
+
+    private fun snapshotWithBinding(mediaId: Long, url: String, binding: SubtitleBinding) =
+        snapshot(mediaId, "影片", url).copy(
+            subtitle = binding.takeIf { it.enabled },
+            hasSubtitleBinding = true,
+        )
+
+    @Test
+    fun `已下载字幕文件丢失时不持久化关闭绑定并回退内嵌中文轨`() {
+        val url = "http://example.com/1.mp4"
+        val missing = java.io.File(System.getProperty("java.io.tmpdir"), "tvplayer-missing-${System.nanoTime()}.srt")
+        assertFalse(missing.exists())
+        deps.snapshots[1L] = snapshotWithBinding(1L, url, binding(1L, url, missing.absolutePath))
+        val messages = collectMessages()
+
+        session.openFullscreen(1L)
+        val engine = deps.engines[0]
+        engine.subtitleTrackList = listOf(
+            TrackInfo(3, "English", "eng"),
+            TrackInfo(7, "简体中文", "chi"),
+        )
+        engine.emitState(PlayerState.Playing)
+
+        // 绑定未被持久化关闭：下次进入影片仍会尝试恢复这条字幕
+        assertTrue(deps.disabledSubtitles.isEmpty())
+        assertTrue(session.state.value.hasSubtitleBinding)
+        assertTrue(messages.contains("字幕文件已丢失，请重新下载"))
+        assertTrue(engine.addedSubtitleFiles.isEmpty())
+        // 回退到内嵌中文轨
+        assertEquals(listOf(7), engine.selectedSubtitleTracks)
+    }
+
+    @Test
+    fun `内嵌字幕轨晚到也会在字幕文件丢失后补选中文字幕`() {
+        val url = "http://example.com/1.mp4"
+        val missing = java.io.File(System.getProperty("java.io.tmpdir"), "tvplayer-missing-${System.nanoTime()}.srt")
+        deps.snapshots[1L] = snapshotWithBinding(1L, url, binding(1L, url, missing.absolutePath))
+
+        session.openFullscreen(1L)
+        val engine = deps.engines[0]
+        // 起播时轨道还没上报
+        engine.emitState(PlayerState.Playing)
+        assertTrue(engine.selectedSubtitleTracks.isEmpty())
+
+        // 轨道就绪后补选中文内嵌轨
+        engine.subtitleTrackList = listOf(TrackInfo(9, "中文", "chi"))
+        engine.emitTracksChanged()
+
+        assertEquals(listOf(9), engine.selectedSubtitleTracks)
+    }
+
+    @Test
+    fun `字幕文件仍在时不再自动切到内嵌中文轨`() {
+        val url = "http://example.com/1.mp4"
+        val file = java.io.File.createTempFile("tvplayer-sub", ".srt")
+        try {
+            deps.snapshots[1L] = snapshotWithBinding(1L, url, binding(1L, url, file.absolutePath))
+            session.openFullscreen(1L)
+            val engine = deps.engines[0]
+            engine.subtitleTrackList = listOf(TrackInfo(7, "简体中文", "chi"))
+            engine.emitState(PlayerState.Playing)
+
+            assertEquals(listOf(file.absolutePath), engine.addedSubtitleFiles)
+            assertTrue(engine.selectedSubtitleTracks.isEmpty())
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun `回退内嵌轨后重新下载字幕后关闭回退轨并挂载外挂字幕`() {
+        val url = "http://example.com/1.mp4"
+        val missing = java.io.File(System.getProperty("java.io.tmpdir"), "tvplayer-missing-${System.nanoTime()}.srt")
+        val downloaded = java.io.File.createTempFile("tvplayer-sub", ".srt")
+        try {
+            val initial = binding(1L, url, missing.absolutePath, offsetMs = 250L)
+            deps.snapshots[1L] = snapshotWithBinding(1L, url, initial)
+            session.openFullscreen(1L)
+            val engine = deps.engines[0]
+            engine.subtitleTrackList = listOf(TrackInfo(7, "简体中文", "chi"))
+            engine.emitState(PlayerState.Playing)
+            assertEquals(listOf(7), engine.selectedSubtitleTracks)
+            engine.selectedSubtitleTracks.clear()
+
+            // 用户重新搜索下载后返回播放页，绑定指向新的字幕文件
+            deps.subtitleBinding = initial.copy(storagePath = downloaded.absolutePath)
+            session.reloadSubtitleAfterSearch()
+
+            assertEquals(listOf(downloaded.absolutePath), engine.addedSubtitleFiles)
+            // 先关闭回退的内嵌轨，再挂载外挂字幕，避免两层字幕叠加
+            assertEquals(listOf(-1), engine.selectedSubtitleTracks)
+            assertTrue(engine.isPlaying)
+            val state = session.state.value
+            assertTrue(state.subtitle?.enabled == true)
+            assertEquals(downloaded.absolutePath, state.subtitle?.storagePath)
+            assertEquals(250L, state.subtitleOffsetMs)
+        } finally {
+            downloaded.delete()
+        }
+    }
+
+    @Test
+    fun `手动关闭字幕后重新下载相同路径的字幕会重新挂载并启用`() {
+        val url = "http://example.com/1.mp4"
+        val file = java.io.File.createTempFile("tvplayer-sub", ".srt")
+        try {
+            val saved = binding(1L, url, file.absolutePath, offsetMs = 0L)
+            deps.snapshots[1L] = snapshotWithBinding(1L, url, saved)
+            session.openFullscreen(1L)
+            val engine = deps.engines[0]
+            engine.emitState(PlayerState.Playing)
+            session.disableSubtitle()
+            assertEquals(listOf(1L), deps.disabledSubtitles)
+            engine.addedSubtitleFiles.clear()
+
+            deps.subtitleBinding = saved.copy(updatedAt = 200L)
+            session.reloadSubtitleAfterSearch()
+
+            assertEquals(listOf(file.absolutePath), engine.addedSubtitleFiles)
+            assertTrue(session.state.value.subtitle?.enabled == true)
+            assertTrue(engine.isPlaying)
+            // 用户明确关闭的那次保持持久化关闭
+            assertEquals(listOf(1L), deps.disabledSubtitles)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun `重新搜索失败时保留原有外挂字幕不丢失`() {
+        val url = "http://example.com/1.mp4"
+        val file = java.io.File.createTempFile("tvplayer-sub", ".srt")
+        try {
+            val saved = binding(1L, url, file.absolutePath, offsetMs = 600L)
+            deps.snapshots[1L] = snapshotWithBinding(1L, url, saved).copy(subtitleOffsetMs = 600L)
+            val messages = collectMessages()
+            session.openFullscreen(1L)
+            val engine = deps.engines[0]
+            engine.emitState(PlayerState.Playing)
+            engine.addedSubtitleFiles.clear()
+
+            deps.subtitleBinding = null
+            session.reloadSubtitleAfterSearch()
+
+            assertEquals(listOf(file.absolutePath), engine.addedSubtitleFiles)
+            assertEquals(600L, engine.subtitleDelays.last())
+            assertTrue(messages.contains("字幕搜索失败：未保存字幕文件"))
+        } finally {
+            file.delete()
+        }
     }
 
 }

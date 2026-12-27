@@ -150,6 +150,14 @@ class PlaybackSession(
     private var subtitleAutoSelected: Boolean = false
     private var subtitleOffsetMs: Long = 0L
 
+    /**
+     * 本片绑定字幕文件丢失、已回退到内嵌中文轨时，记录回退轨的 id，
+     * 用户重新下载并挂载字幕后取消该内嵌轨，避免外挂与内嵌同时显示。
+     */
+    private var fallbackEmbeddedTrackId: Int? = null
+    /** 尚无字幕轨、等待轨道事件再补选一次内嵌中文轨。 */
+    private var subtitleAutoSelectRetryOnTracks: Boolean = false
+
     private var outputOwner: Any? = null
     private var outputAttachment: ((PlayerEngine) -> Unit)? = null
 
@@ -257,7 +265,9 @@ class PlaybackSession(
         lastSavedPositionMs = 0L
         pendingSubtitleRestore = null
         subtitleAutoSelected = false
+        subtitleAutoSelectRetryOnTracks = false
         subtitleOffsetMs = 0L
+        fallbackEmbeddedTrackId = null
         _state.value = PlaybackUiState(mode = PlaybackMode.FULLSCREEN, mediaId = mediaId, preparing = true)
 
         loadJob = scope.launch {
@@ -344,7 +354,9 @@ class PlaybackSession(
         lastSavedPositionMs = 0L
         pendingSubtitleRestore = null
         subtitleAutoSelected = false
+        subtitleAutoSelectRetryOnTracks = false
         subtitleOffsetMs = 0L
+        fallbackEmbeddedTrackId = null
         resetPlaybackInternals()
         // 切换影片时由紧随其后的 startNewFullscreen 直接发布新状态，避免中间 NONE 触发页面关闭。
         if (resetState) _state.value = PlaybackUiState()
@@ -366,6 +378,8 @@ class PlaybackSession(
         configuredResourceUrl = null
         currentAudioTrack = null
         currentSubtitleSource = SubtitleSourceState.Off
+        fallbackEmbeddedTrackId = null
+        subtitleAutoSelectRetryOnTracks = false
         firstFrameStartedNs = null
         firstFrameMeasured = false
     }
@@ -902,6 +916,7 @@ class PlaybackSession(
             return
         }
         if (engine?.isPlaying == true) maybeAutoSelectChineseEmbedded()
+        engine?.subtitleTracks()?.let { onSubtitleTracksAvailable(it) }
     }
 
     private fun onPlaying() {
@@ -923,9 +938,11 @@ class PlaybackSession(
             val path = binding.storagePath
             if (binding.enabled && path != null && File(path).exists()) {
                 applySubtitleFileInternal(path, subtitleOffsetMs, SubtitleSourceState.OnlineCache(path))
-            } else if (path != null && !File(path).exists()) {
-                emit("字幕文件已丢失，已关闭字幕")
-                disableSubtitleSilently()
+            } else if (binding.enabled && path != null && !File(path).exists()) {
+                // 文件丢失只影响本次播放：保留绑定记录（不持久化关闭），
+                // 回退到内嵌中文轨并提示重新下载，重新下载后仍能恢复到同一绑定。
+                subtitleAutoSelected = false
+                emit("字幕文件已丢失，请重新下载")
             }
         }
         maybeAutoSelectChineseEmbedded()
@@ -990,6 +1007,11 @@ class PlaybackSession(
         val eng = engine ?: return true
         val snap = restore.snapshot
         var complete = true
+        // 重匹配会重新应用字幕来源：先清除此前自动回退留下的内嵌轨标记。
+        fallbackEmbeddedTrackId = null
+        subtitleAutoSelectRetryOnTracks = false
+        // 偏移以最新快照为准，避免沿用切换前或上次恢复时的旧值。
+        subtitleOffsetMs = snap.subtitleOffsetMs
 
         val desiredAudio = snap.audioTrack
         if (desiredAudio != null) {
@@ -1026,6 +1048,7 @@ class PlaybackSession(
                         val matched = tracks.firstOrNull { it.id == matchedId }
                         currentSubtitleSource = matched?.let { SubtitleSourceState.Embedded(describeTrack(it, tracks)) } ?: sub
                         subtitleAutoSelected = true
+                        fallbackEmbeddedTrackId = matchedId
                     } else {
                         emit("内嵌字幕轨道未匹配到，已保留原字幕来源记录")
                     }
@@ -1046,12 +1069,26 @@ class PlaybackSession(
         }
         val eng = engine ?: return
         if (!File(path).exists()) {
-            emit("字幕文件已丢失，已保留原字幕来源记录")
+            // 文件丢失只影响本次播放：不持久化关闭字幕绑定，保留记录并回退内嵌中文轨，提示重新下载。
+            subtitleAutoSelected = true
+            // 保留原字幕来源记录：后续重新搜索失败时仍能按路径恢复这份字幕。
+            currentSubtitleSource = when (source) {
+                is SubtitleSourceState.ExternalFile -> SubtitleSourceState.ExternalFile(path)
+                else -> SubtitleSourceState.OnlineCache(path)
+            }
+            emit("字幕文件已丢失，请重新下载")
             return
         }
         val ok = eng.addSubtitleFile(path)
         if (ok) {
+            val fallback = fallbackEmbeddedTrackId
+            if (fallback != null) {
+                // 之前因字幕文件丢失回退到内嵌中文轨：外挂字幕恢复后关闭回退轨，避免两层字幕叠加。
+                eng.selectSubtitleTrack(-1)
+                fallbackEmbeddedTrackId = null
+            }
             subtitleAutoSelected = true
+            subtitleAutoSelectRetryOnTracks = false
             subtitleOffsetMs = offsetMs
             currentSubtitleSource = when (source) {
                 is SubtitleSourceState.ExternalFile -> SubtitleSourceState.ExternalFile(path)
@@ -1123,15 +1160,51 @@ class PlaybackSession(
     /** 没有下载字幕绑定时，优先自动选中中文内嵌字幕轨。 */
     private fun maybeAutoSelectChineseEmbedded() {
         if (subtitleAutoSelected) return
-        if (_state.value.hasSubtitleBinding) return
-        val current = engine ?: return
-        val tracks = current.subtitleTracks()
-        if (tracks.isEmpty()) return
-        val chinese = tracks.firstOrNull { track ->
-            val name = track.name.lowercase()
-            CHINESE_TRACK_KEYWORDS.any { name.contains(it) }
-        } ?: return
+        val tracks = engine?.subtitleTracks().orEmpty()
+        val chinese = tracks.firstOrNull { isChineseTrack(it) }
+        if (chinese != null) {
+            if (hasUsableSubtitleBinding()) return
+            selectChineseEmbedded(chinese, tracks)
+            return
+        }
+        if (tracks.isEmpty()) {
+            // 轨道尚未就绪：轨道事件首次上报字幕轨时再尝试补选一次。
+            subtitleAutoSelectRetryOnTracks = true
+        } else {
+            // 已有字幕轨但没有中文轨：不再反复重试。
+            subtitleAutoSelected = true
+        }
+    }
+
+    /** 首次上报字幕轨时，再尝试一次自动选中文内嵌轨。 */
+    private fun onSubtitleTracksAvailable(available: List<TrackInfo>) {
+        if (!subtitleAutoSelectRetryOnTracks) return
+        if (available.isEmpty()) return
+        subtitleAutoSelectRetryOnTracks = false
+        if (subtitleAutoSelected) return
+        val chinese = available.firstOrNull { isChineseTrack(it) } ?: return
+        if (hasUsableSubtitleBinding()) return
+        selectChineseEmbedded(chinese, available)
+    }
+
+    private fun isChineseTrack(track: TrackInfo): Boolean {
+        val name = track.name.lowercase()
+        return CHINESE_TRACK_KEYWORDS.any { name.contains(it) }
+    }
+
+    /** 存在已绑定且文件仍在的字幕：不再自动切到内嵌轨。文件丢失的绑定不阻止回退。 */
+    private fun hasUsableSubtitleBinding(): Boolean {
+        val state = _state.value
+        if (!state.hasSubtitleBinding) return false
+        val path = state.subtitle?.storagePath
+        return state.subtitle?.enabled == true && path != null && File(path).exists()
+    }
+
+    private fun selectChineseEmbedded(chinese: TrackInfo, tracks: List<TrackInfo>) {
         subtitleAutoSelected = true
+        subtitleAutoSelectRetryOnTracks = false
+        if (fallbackEmbeddedTrackId == null) fallbackEmbeddedTrackId = chinese.id
+        val current = engine ?: return
         current.selectSubtitleTrack(chinese.id)
         current.setSubtitleDelayMs(subtitleOffsetMs)
         currentSubtitleSource = SubtitleSourceState.Embedded(describeTrack(chinese, tracks))
@@ -1208,6 +1281,7 @@ class PlaybackSession(
         val current = engine ?: return
         current.selectSubtitleTrack(trackId)
         val tracks = current.subtitleTracks()
+        fallbackEmbeddedTrackId = null
         if (trackId < 0) {
             currentSubtitleSource = SubtitleSourceState.Off
             subtitleAutoSelected = true
@@ -1230,9 +1304,21 @@ class PlaybackSession(
 
     private fun applySubtitleFileInternal(path: String, offsetMs: Long, source: SubtitleSourceState) {
         subtitleAutoSelected = true
+        mountSubtitleFile(path, offsetMs, source)
+    }
+
+    /** 真正把字幕文件挂到引擎上；不改变自动选轨标记，供起播恢复与用户操作共用。 */
+    private fun mountSubtitleFile(path: String, offsetMs: Long, source: SubtitleSourceState): Boolean {
         val current = engine
         val ok = current != null && current.addSubtitleFile(path)
         if (ok) {
+            subtitleAutoSelectRetryOnTracks = false
+            val fallback = fallbackEmbeddedTrackId
+            if (fallback != null && source !is SubtitleSourceState.Embedded) {
+                // 之前因字幕文件丢失回退到内嵌中文轨：外挂字幕恢复后关闭回退轨，避免两层字幕叠加。
+                current!!.selectSubtitleTrack(-1)
+                fallbackEmbeddedTrackId = null
+            }
             subtitleOffsetMs = offsetMs
             currentSubtitleSource = source
             current!!.setSubtitleDelayMs(offsetMs)
@@ -1241,6 +1327,7 @@ class PlaybackSession(
         } else {
             emit("字幕挂载失败：${PlaybackLogSanitizer.sanitizeMessage(path)}")
         }
+        return ok
     }
 
     /** 明确关闭字幕并持久化，重进影片不再自动启用。 */
@@ -1251,6 +1338,8 @@ class PlaybackSession(
 
     private fun disableSubtitleSilently() {
         subtitleAutoSelected = true
+        subtitleAutoSelectRetryOnTracks = false
+        fallbackEmbeddedTrackId = null
         currentSubtitleSource = SubtitleSourceState.Off
         engine?.selectSubtitleTrack(-1)
         val mediaId = _state.value.mediaId
@@ -1270,17 +1359,32 @@ class PlaybackSession(
         applySubtitleFileInternal(path, subtitleOffsetMs, SubtitleSourceState.OnlineCache(path))
     }
 
-    /** 字幕搜索页返回后重新读取绑定并挂载；失败时提示并恢复播放。 */
+    /**
+     * 手动关闭字幕后绑定记录仍在（[PlaybackUiState.hasSubtitleBinding] 为 true），
+     * 用户在播放页重新在线下载并返回时，即使路径相同也要重新挂载。
+     */
     fun reloadSubtitleAfterSearch() {
         scope.launch {
             val mediaId = _state.value.mediaId
             val binding = if (mediaId > 0) dependencies.findSubtitleBinding(mediaId) else null
             val path = binding?.storagePath
             if (binding != null && path != null && File(path).exists()) {
-                _state.update { it.copy(subtitle = binding, hasSubtitleBinding = true) }
-                applySubtitleFileInternal(path, binding.offsetMs, SubtitleSourceState.OnlineCache(path))
+                _state.update { it.copy(subtitle = binding.copy(enabled = true), hasSubtitleBinding = true) }
+                mountSubtitleFile(path, binding.offsetMs, SubtitleSourceState.OnlineCache(path))
             } else {
                 emit("字幕搜索失败：未保存字幕文件")
+                // 未挂载新字幕时沿用原字幕来源，保证返回后字幕不丢失。
+                val previous = pendingSubtitleRestore ?: _state.value.subtitle
+                when (val source = currentSubtitleSource) {
+                    is SubtitleSourceState.Embedded -> Unit
+                    is SubtitleSourceState.ExternalFile -> restoreSubtitleFile(source, subtitleOffsetMs)
+                    is SubtitleSourceState.OnlineCache -> restoreSubtitleFile(source, subtitleOffsetMs)
+                    SubtitleSourceState.Off -> previous
+                        ?.takeIf { it.enabled }
+                        ?.storagePath
+                        ?.takeIf { File(it).exists() }
+                        ?.let { restoreSubtitleFile(SubtitleSourceState.OnlineCache(it), previous.offsetMs) }
+                }
             }
             engine?.play()
         }

@@ -765,6 +765,16 @@ class PlayerActivity : ComponentActivity() {
                 session.applySubtitleFile(localPath, saved.offsetMs)
                 closeSubtitlePanel()
             }
+        } else if (state.hasSubtitleBinding && saved?.storagePath != null) {
+            // 绑定记录还在但字幕文件已不在：提供直接重新搜索/下载的入口，而不是让字幕"丢失"。
+            val name = saved.displayName ?: File(saved.storagePath).name
+            addOption(container, getString(R.string.player_subtitle_local_missing, name)) {
+                closeSubtitlePanel()
+                session.pause()
+                subtitleSearchLauncher.launch(
+                    SubtitleSearchActivity.intent(this, mediaId, state.title),
+                )
+            }
         }
         state.declaredSubtitles.forEach { subtitle ->
             val name = declaredSubtitleName(subtitle.url)

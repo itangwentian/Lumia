@@ -821,7 +821,14 @@ class SubtitleOffsetStore(private val db: SQLiteDatabase) {
 
 class SubtitleStore(private val db: SQLiteDatabase) {
 
+    /**
+     * 写入字幕绑定。字幕以真实资源地址为身份：
+     * - 绑定带资源地址时，清理同一地址的其它键（旧 `id:` 键或指向已重建媒体行的 `url:` 键），
+     *   避免同一影片残留多条绑定，或旧绑定遮蔽新下载的字幕；
+     * - 绑定不带资源地址时，只清理同一媒体行的旧键。
+     */
     fun save(binding: SubtitleBinding) {
+        val url = binding.url()
         db.beginTransaction()
         try {
             // 同一媒体行重建后键可能变化：清理旧键记录，避免同一影片残留多条绑定。
@@ -830,10 +837,17 @@ class SubtitleStore(private val db: SQLiteDatabase) {
                 "media_id = ? AND media_key != ?",
                 arrayOf(binding.mediaId.toString(), binding.mediaKey),
             )
+            if (url != null) {
+                db.delete(
+                    MediaSchema.TABLE_SUBTITLES,
+                    "resource_url = ? AND media_key != ?",
+                    arrayOf(url, binding.mediaKey),
+                )
+            }
             val values = ContentValues().apply {
                 put("media_key", binding.mediaKey)
                 put("media_id", binding.mediaId)
-                put("resource_url", SubtitleMediaKey.resourceUrlOf(binding.mediaKey))
+                put("resource_url", url)
                 put("provider", binding.provider)
                 put("subtitle_file_id", binding.subtitleFileId)
                 put("language", binding.language)
@@ -850,11 +864,21 @@ class SubtitleStore(private val db: SQLiteDatabase) {
         }
     }
 
-    /** 优先按稳定键（资源地址）命中；旧数据或地址变化时退回按媒体行 ID 查找。 */
+    /**
+     * 查找字幕绑定。有资源地址时优先按资源地址命中（媒体行重建/重复目录树都能命中同一份字幕），
+     * 不把其它资源地址上的旧绑定按 media_id 回退误用；无地址时按媒体行 ID 查找。
+     */
     fun find(mediaId: Long, resourceUrl: String?): SubtitleBinding? {
-        val key = SubtitleMediaKey.of(mediaId, resourceUrl)
-        return query("media_key = ?", arrayOf(key))
-            ?: query("media_id = ?", arrayOf(mediaId.toString()))
+        val url = resourceUrl?.takeIf { it.isNotBlank() }
+        if (url != null) {
+            return query(
+                "media_key = ? OR resource_url = ?",
+                arrayOf(SubtitleMediaKey.of(mediaId, url), url),
+                orderBy = "updated_at DESC",
+            )
+        }
+        return query("media_key = ?", arrayOf(SubtitleMediaKey.of(mediaId, null)))
+            ?: query("media_id = ?", arrayOf(mediaId.toString()), orderBy = "updated_at DESC")
     }
 
     fun updateOffset(mediaId: Long, resourceUrl: String?, offsetMs: Long, now: Long) {
@@ -873,20 +897,104 @@ class SubtitleStore(private val db: SQLiteDatabase) {
         update(values, mediaId, resourceUrl)
     }
 
-    private fun update(values: ContentValues, mediaId: Long, resourceUrl: String?) {
-        val key = SubtitleMediaKey.of(mediaId, resourceUrl)
-        val updated = db.update(
-            MediaSchema.TABLE_SUBTITLES,
-            values,
-            "media_key = ?",
-            arrayOf(key),
-        )
-        if (updated == 0) {
-            db.update(MediaSchema.TABLE_SUBTITLES, values, "media_id = ?", arrayOf(mediaId.toString()))
+    /** 清空全部字幕绑定（手动清理字幕缓存时同步清理，保证绑定与文件一致）。 */
+    fun clear() {
+        db.delete(MediaSchema.TABLE_SUBTITLES, null, null)
+    }
+
+    /** 按资源地址删除绑定（缓存回收删除字幕文件时同步清理绑定）。 */
+    fun deleteByResourceUrls(urls: Collection<String>) {
+        if (urls.isEmpty()) return
+        val unique = urls.filter { it.isNotBlank() }.distinct()
+        db.beginTransaction()
+        try {
+            for (chunk in unique.chunked(OR_DELETE_CHUNK)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                db.delete(
+                    MediaSchema.TABLE_SUBTITLES,
+                    "resource_url IN ($placeholders)",
+                    chunk.toTypedArray(),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
 
-    private fun query(selection: String, args: Array<String>): SubtitleBinding? =
+    /** 按媒体行 ID 删除绑定（旧数据没有资源地址时缓存回收用）。 */
+    fun deleteByMediaIds(mediaIds: Collection<Long>) {
+        if (mediaIds.isEmpty()) return
+        val unique = mediaIds.filter { it > 0 }.distinct()
+        db.beginTransaction()
+        try {
+            for (chunk in unique.chunked(OR_DELETE_CHUNK)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                db.delete(
+                    MediaSchema.TABLE_SUBTITLES,
+                    "media_id IN ($placeholders)",
+                    chunk.map { it.toString() }.toTypedArray(),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** 全部绑定的文件路径 → 稳定媒体键（`url:` 键优先，旧 `id:` 键尽力还原）。 */
+    fun storagePaths(): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        db.query(
+            MediaSchema.TABLE_SUBTITLES,
+            arrayOf("storage_path", "media_key", "resource_url"),
+            null,
+            null,
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val path = if (cursor.isNull(0)) null else cursor.getString(0)
+                if (path.isNullOrBlank()) continue
+                val key = cursor.getString(1)
+                val url = if (cursor.isNull(2)) null else cursor.getString(2)
+                result[path] = if (!url.isNullOrBlank()) SubtitleMediaKey.of(0L, url) else key
+            }
+        }
+        return result
+    }
+
+    private fun update(values: ContentValues, mediaId: Long, resourceUrl: String?) {
+        val url = resourceUrl?.takeIf { it.isNotBlank() }
+        if (url != null) {
+            val updated = db.update(
+                MediaSchema.TABLE_SUBTITLES,
+                values,
+                "media_key = ? OR resource_url = ?",
+                arrayOf(SubtitleMediaKey.of(mediaId, url), url),
+            )
+            if (updated > 0) return
+        } else {
+            val updated = db.update(
+                MediaSchema.TABLE_SUBTITLES,
+                values,
+                "media_key = ?",
+                arrayOf(SubtitleMediaKey.of(mediaId, null)),
+            )
+            if (updated > 0) return
+        }
+        db.update(MediaSchema.TABLE_SUBTITLES, values, "media_id = ?", arrayOf(mediaId.toString()))
+    }
+
+    private fun SubtitleBinding.url(): String? =
+        SubtitleMediaKey.resourceUrlOf(mediaKey)
+
+    private fun query(
+        selection: String,
+        args: Array<String>,
+        orderBy: String? = null,
+    ): SubtitleBinding? =
         db.query(
             MediaSchema.TABLE_SUBTITLES,
             COLUMNS,
@@ -894,7 +1002,8 @@ class SubtitleStore(private val db: SQLiteDatabase) {
             args,
             null,
             null,
-            null,
+            orderBy,
+            "1",
         ).use { cursor ->
             if (!cursor.moveToFirst()) {
                 null
@@ -915,6 +1024,9 @@ class SubtitleStore(private val db: SQLiteDatabase) {
         }
 
     private companion object {
+        /** 分块删除，避免超出 SQLite 绑定参数上限。 */
+        const val OR_DELETE_CHUNK = 500
+
         val COLUMNS = arrayOf(
             "media_key", "media_id", "provider", "subtitle_file_id", "language", "display_name",
             "storage_path", "offset_ms", "enabled", "updated_at",

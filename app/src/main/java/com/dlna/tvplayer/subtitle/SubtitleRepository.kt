@@ -51,6 +51,8 @@ class SubtitleRepository(
 
     private val appContext = context.applicationContext
     private val http = LanHttpClient()
+    @Volatile
+    private var cacheLimitBytes: Long = CACHE_LIMIT_BYTES
     private val downloadMutex = Mutex()
     private val cache = object : LinkedHashMap<String, CachedResult>() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedResult>?): Boolean =
@@ -61,7 +63,10 @@ class SubtitleRepository(
             size > MAX_PENDING_PACKS
     }
 
-    fun existingBinding(mediaId: Long): SubtitleBinding? = subtitleStore.find(mediaId, resourceUrlOf(mediaId))
+    fun existingBinding(mediaId: Long): SubtitleBinding? {
+        val key = resolveMediaKey(mediaId)
+        return subtitleStore.find(mediaId, SubtitleMediaKey.resourceUrlOf(key))
+    }
 
     /** 结构化检索：按主查询、去年份、别名顺序最多发起 3 次请求（任务 6.4）。 */
     suspend fun search(media: MediaQuery): SubtitleSearchResult = withContext(Dispatchers.IO) {
@@ -140,7 +145,7 @@ class SubtitleRepository(
                 }
 
                 val normalized = SubtitleEncoding.normalizeToUtf8(picked.bytes)
-                val mediaKey = mediaKeyResolver(mediaId)
+                val mediaKey = resolveMediaKey(mediaId)
                 val target = File(directoryFor(mediaKey), safeFileName(candidate.fileName ?: picked.fileName))
                 if (!SubtitleFileWriter.validate(normalized.first, target.name)) {
                     return@withContext SubtitleDownloadResult.Failure("字幕内容无效或时间轴损坏")
@@ -192,7 +197,7 @@ class SubtitleRepository(
                 val displayName = picked.fileName.takeIf { SubtitleArchive.isSubtitleName(it) } ?: sourceName
 
                 val normalized = SubtitleEncoding.normalizeToUtf8(picked.bytes)
-                val mediaKey = mediaKeyResolver(mediaId)
+                val mediaKey = resolveMediaKey(mediaId)
                 val target = File(directoryFor(mediaKey), safeFileName(displayName))
                 if (!SubtitleFileWriter.validate(normalized.first, target.name)) {
                     return@withContext SubtitleDownloadResult.Failure("字幕内容无效或时间轴损坏")
@@ -220,7 +225,7 @@ class SubtitleRepository(
 
     /** 删除某影片已下载的字幕文件（绑定表由字幕关闭逻辑处理）。 */
     fun clearFiles(mediaId: Long) {
-        directoryFor(mediaKeyResolver(mediaId)).listFiles()?.forEach { it.delete() }
+        directoryFor(resolveMediaKey(mediaId)).listFiles()?.forEach { it.delete() }
         // 兼容旧版按媒体 ID 命名的目录。
         File(appContext.filesDir, "$SUBTITLE_DIR/$mediaId").listFiles()?.forEach { it.delete() }
     }
@@ -228,33 +233,88 @@ class SubtitleRepository(
     /**
      * 字幕缓存上限 100MB（任务 7.10）：超出时按最近使用时间删除最旧文件，
      * 当前正在播放影片的字幕目录不参与清理。
+     *
+     * 删除文件时同步清理对应绑定，保证"文件在 → 绑定在 → 字幕可恢复"：
+     * 不再留下指向已删除文件的绑定（否则下次起播会被当作字幕丢失），
+     * 也无文件可删时优先回收没有绑定的游离文件。
      */
     suspend fun pruneCache(currentMediaId: Long? = null) = withContext(Dispatchers.IO) {
         val protectedNames = buildSet {
-            currentMediaId?.let {
-                add(keyDirectoryName(mediaKeyResolver(it)))
+            currentMediaId?.let { mediaId ->
                 // 兼容旧版按媒体 ID 命名的目录。
-                add(it.toString())
+                add(mediaId.toString())
+                // 当前影片解析出的键与已有绑定对应的键都保护。
+                val resolved = mediaKeyResolver(mediaId)
+                add(keyDirectoryName(resolved))
+                subtitleStore.find(mediaId, null)?.mediaKey?.let { add(keyDirectoryName(it)) }
             }
         }
         val root = File(appContext.filesDir, SUBTITLE_DIR)
         val directories = root.listFiles()?.filter { it.isDirectory } ?: return@withContext
         val allFiles = directories.flatMap { it.listFiles()?.toList().orEmpty() }.filter { it.isFile }
         var total = allFiles.sumOf { it.length() }
-        if (total <= CACHE_LIMIT_BYTES) return@withContext
+        if (total <= cacheLimitBytes) return@withContext
+        val boundKeys = subtitleStore.storagePaths()
         val removable = allFiles
             .filter { it.parentFile?.name !in protectedNames }
-            .sortedBy { it.lastModified() }
+            .sortedWith(
+                // 先回收没有绑定的游离文件，再按最近使用时间回收已绑定的字幕。
+                compareBy<File> { it.absolutePath in boundKeys }.thenBy { it.lastModified() },
+            )
+        val removedUrls = mutableSetOf<String>()
+        val removedIds = mutableSetOf<Long>()
         for (file in removable) {
-            if (total <= CACHE_LIMIT_BYTES) break
+            if (total <= cacheLimitBytes) break
             val size = file.length()
-            if (file.delete()) total -= size
+            if (!file.delete()) continue
+            total -= size
+            boundKeys[file.absolutePath]?.let { bindingKey ->
+                val url = SubtitleMediaKey.resourceUrlOf(bindingKey)
+                if (url != null) {
+                    removedUrls += url
+                } else {
+                    bindingKey.removePrefix("id:").toLongOrNull()?.let { removedIds += it }
+                }
+            }
         }
+        if (removedUrls.isNotEmpty()) subtitleStore.deleteByResourceUrls(removedUrls)
+        if (removedIds.isNotEmpty()) subtitleStore.deleteByMediaIds(removedIds)
     }
 
-    /** 设置页手动清理全部字幕缓存（任务 7.10）。 */
+    @androidx.annotation.VisibleForTesting
+    internal fun setCacheLimitBytesForTest(bytes: Long) {
+        cacheLimitBytes = bytes
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun resolveKeyForTest(mediaId: Long): String = resolveMediaKey(mediaId)
+
+    /**
+     * 设置页手动清理全部字幕缓存（任务 7.10）。
+     * 文件与绑定一并清理：清除后重进影片会重新自动搜索/下载，而不是留下"字幕丢失"的悬空绑定。
+     */
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         File(appContext.filesDir, SUBTITLE_DIR).listFiles()?.forEach { it.deleteRecursively() }
+        subtitleStore.clear()
+    }
+
+    /**
+     * 解析稳定媒体键：优先资源地址；媒体行已重建、地址缺失但已有绑定时沿用原键，
+     * 避免把旧键的绑定改写成无法命中的 `id:` 键。
+     */
+    private fun resolveMediaKey(mediaId: Long): String {
+        val resolved = mediaKeyResolver(mediaId)
+        val url = SubtitleMediaKey.resourceUrlOf(resolved)
+        if (url != null) {
+            // 同一地址已有稳定 `url:` 绑定（旧媒体行或重复目录树上的另一行）：沿用原键，避免重复绑定。
+            val byUrl = subtitleStore.find(0L, url)
+            if (byUrl != null && byUrl.mediaKey.startsWith("url:")) return byUrl.mediaKey
+            // 没有 `url:` 绑定时使用稳定的资源地址键；同媒体行上的旧 `id:` 记录会因键不同被新绑定清理。
+            return resolved
+        }
+        val existing = subtitleStore.find(mediaId, null) ?: return resolved
+        if (existing.mediaId != mediaId) return resolved
+        return if (existing.mediaKey.startsWith("url:")) existing.mediaKey else resolved
     }
 
     private suspend fun requestCached(provider: SubtitleProvider, query: String): List<SubtitleCandidate> {
@@ -276,9 +336,6 @@ class SubtitleRepository(
         val key = settings.openSubtitlesApiKey
         return if (key.isNotBlank()) providerFactory(key) else null
     }
-
-    private fun resourceUrlOf(mediaId: Long): String? =
-        SubtitleMediaKey.resourceUrlOf(mediaKeyResolver(mediaId))
 
     /** 目录按稳定媒体键的哈希命名，媒体库重扫重建 media_id 后仍命中同一份已下载字幕。 */
     private fun directoryFor(mediaKey: String): File =

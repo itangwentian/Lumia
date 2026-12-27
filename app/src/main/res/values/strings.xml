@@ -54,6 +54,7 @@
     <string name="player_subtitle_off">关闭字幕</string>
     <string name="player_subtitle_online">在线搜索</string>
     <string name="player_subtitle_local">已下载字幕</string>
+    <string name="player_subtitle_local_missing">已下载字幕：%1$s（文件缺失，点击重新下载）</string>
     <string name="player_subtitle_embedded">内嵌字幕</string>
     <string name="player_subtitle_external">外挂字幕</string>
     <string name="player_subtitle_external_loading">正在加载外挂字幕…</string>
