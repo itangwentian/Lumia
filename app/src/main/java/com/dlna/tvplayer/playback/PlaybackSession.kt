@@ -1262,6 +1262,10 @@ class PlaybackSession(
         if (current.isPlaying) current.pause() else current.play()
     }
 
+    fun previewSeekTo(positionMs: Long) {
+        engine?.previewSeekTo(positionMs)
+    }
+
     fun seekTo(positionMs: Long) {
         engine?.seekTo(positionMs)
     }

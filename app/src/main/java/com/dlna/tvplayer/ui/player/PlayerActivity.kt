@@ -631,11 +631,19 @@ class PlayerActivity : ComponentActivity() {
     // ---------------- UI 状态 ----------------
 
     private fun updateProgressUi() {
-        val position = session.positionMs
+        val position = if (seekTracking) currentSeekHoldTarget() else session.positionMs
         val duration = durationMs.coerceAtLeast(0)
         binding.playerSeek.isEnabled = seekable
         binding.playerSeek.progress = PlaybackProgress.progressOf(position, duration)
         binding.playerTimeCurrent.text = PlaybackProgress.formatTime(position)
+        if (binding.playerSeekHud.visibility == View.VISIBLE) {
+            binding.playerSeekTarget.text = PlaybackProgress.formatTime(position)
+            binding.playerSeekDelta.text = formatSeekDelta(position - seekBaseMs)
+            binding.playerSeekBar.setRatios(
+                targetRatio = PlaybackProgress.progressOf(position, duration) / PlaybackProgress.SEEK_PROGRESS_MAX.toFloat(),
+                baseRatio = PlaybackProgress.progressOf(seekBaseMs, duration) / PlaybackProgress.SEEK_PROGRESS_MAX.toFloat(),
+            )
+        }
         binding.playerTimeTotal.text = PlaybackProgress.formatTime(duration)
         updateBottomProgress(PlaybackProgress.progressOf(position, duration).toFloat() / PlaybackProgress.SEEK_PROGRESS_MAX)
     }
@@ -1204,7 +1212,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     /**
-     * 左右键：单击 ±10 秒；按住超过 0.5 秒后按 [HoldSeekPolicy] 逐级加速，
+     * 左右键：单击 ±10 秒；按住超过 0.3 秒后按 [HoldSeekPolicy] 逐级加速，
      * 按住期间按 [SeekPreviewThrottle] 节流预览画面与目标位置，抬起时提交最终目标，
      * 避免每个刷新周期都 seek 造成服务端压力。
      */
@@ -1281,7 +1289,7 @@ class PlayerActivity : ComponentActivity() {
             baseRatio = PlaybackProgress.progressOf(seekBaseMs, durationMs) / PlaybackProgress.SEEK_PROGRESS_MAX.toFloat(),
         )
         // 按住期间节流提交预览跳转，让画面随快进/快退目标实时刷新，而不是只在松开时跳一次。
-        seekPreviewThrottle.requestTarget(target, heldMs, now)?.let { session.seekTo(it) }
+        seekPreviewThrottle.requestTarget(target, heldMs, now)?.let { session.previewSeekTo(it) }
     }
 
     /** 位移量：相对起跳位置的有符号差值，例如 +1:30 / -0:10。 */
@@ -1295,10 +1303,11 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun finishSeekHold() {
-        val target = currentSeekHoldTarget()
-        val alreadyPreviewed = seekPreviewThrottle.alreadySubmitted(target)
+        val target = if (SystemClock.elapsedRealtime() - seekHoldStartMs < 300L) {
+            PlaybackProgress.clampSeek(seekBaseMs + HoldSeekPolicy.TAP_DISTANCE_MS * seekDirection, durationMs)
+        } else currentSeekHoldTarget()
         stopSeekHoldState()
-        if (!alreadyPreviewed) session.seekTo(target)
+        session.seekTo(target)
         updateProgressUi()
         scheduleHide()
         syncPauseBadge(session.state.value)

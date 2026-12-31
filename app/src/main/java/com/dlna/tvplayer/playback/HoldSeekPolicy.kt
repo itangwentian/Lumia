@@ -3,7 +3,7 @@ package com.dlna.tvplayer.playback
 /**
  * 长按左右键快进/快退的加速策略（纯逻辑，便于单元测试）。
  *
- * 单击固定 ±10 秒；按住超过 0.5 秒后开始持续移动，并按按住时长逐级提速
+ * 单击固定 ±10 秒；按住超过 0.3 秒后开始持续移动，并按按住时长逐级提速
  * （×2 → ×4 → ×8 → ×16）。按住期间由 [SeekPreviewThrottle] 节流提交预览跳转让画面实时刷新，
  * 松开时提交最终目标，避免单击也触发预览跳转或每个刷新周期都 seek 给服务端造成压力。
  */
@@ -20,7 +20,7 @@ object HoldSeekPolicy {
 
     private val STAGES = listOf(
         Stage(fromMs = 0L, multiplier = 0),
-        Stage(fromMs = 500L, multiplier = 2),
+        Stage(fromMs = 300L, multiplier = 2),
         Stage(fromMs = 1_500L, multiplier = 4),
         Stage(fromMs = 3_000L, multiplier = 8),
         Stage(fromMs = 6_000L, multiplier = 16),
@@ -29,7 +29,7 @@ object HoldSeekPolicy {
     /** 按住 [heldMs] 后相对起点的目标偏移量（毫秒，非负）；按住越久增长越快。 */
     fun distanceMs(heldMs: Long): Long {
         val held = heldMs.coerceAtLeast(0L)
-        var distance = TAP_DISTANCE_MS
+        var distance = if (held >= 300L) TAP_DISTANCE_MS else 0L
         for (index in STAGES.indices) {
             val stage = STAGES[index]
             if (held <= stage.fromMs) break
@@ -83,7 +83,7 @@ class SeekPreviewThrottle(
 
     companion object {
         /** 按住超过该时长才进入画面预览，单击仍只在松开时提交一次跳转。 */
-        const val START_DELAY_MS = 250L
+        const val START_DELAY_MS = 300L
 
         /** 两次画面预览跳转的最小间隔（毫秒）：4K 片源单次 seek 会 flush 解码器，间隔过短会连续卡顿。 */
         const val INTERVAL_MS = 800L

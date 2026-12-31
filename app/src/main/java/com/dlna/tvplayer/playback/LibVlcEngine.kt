@@ -377,6 +377,13 @@ class LibVlcEngine(
         if (released) return
         val duration = durationMs
         val target = if (duration > 0) positionMs.coerceIn(0L, duration) else positionMs.coerceAtLeast(0L)
+        applySeek(target, fast = false)
+    }
+
+    override fun previewSeekTo(positionMs: Long) {
+        if (released) return
+        val duration = durationMs
+        val target = if (duration > 0) positionMs.coerceIn(0L, duration) else positionMs.coerceAtLeast(0L)
         // 用户快进/快退使用快速跳转（keyframe 定位），避免每次精确 seek 重启解码器造成长时间卡顿。
         applySeek(target, fast = true)
     }

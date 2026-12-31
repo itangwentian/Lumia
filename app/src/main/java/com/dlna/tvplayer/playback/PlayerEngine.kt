@@ -48,6 +48,8 @@ interface PlayerEngine {
     fun play()
     fun pause()
     fun stop()
+    fun previewSeekTo(positionMs: Long) = seekTo(positionMs)
+
     fun seekTo(positionMs: Long)
     fun setSpeed(speed: Float)
 
