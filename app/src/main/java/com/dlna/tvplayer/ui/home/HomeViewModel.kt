@@ -177,7 +177,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         // 播放进度变化（退出全屏、小窗播放、移除记录）后刷新首页继续观看，确保最新播放排在最左侧。
         // 仅首页可见时刷新，避免全屏播放期间定时保存进度反复重建列表造成卡顿；回到前台时 onForeground 会兜底刷新。
         viewModelScope.launch {
-            container.watchStore.changes.collect { if (homeActive) refreshLibrary() }
+            container.watchStore.changes.collect { if (homeActive) refreshLibrary(forceQueue = true) }
         }
         // 后台封面完成后仅通过版本令牌通知对应卡片刷新，不重载列表、不改滚动位置。
         viewModelScope.launch {
@@ -774,12 +774,15 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             lastScannedControlUrl != device.controlUrl ||
             (lastScanFailedAt > 0 && device.lastSeenAt > lastScanFailedAt)
 
-    private fun refreshLibrary() {
+    private fun refreshLibrary(forceQueue: Boolean = false) {
         // 运行中再次触发只标记待刷新：IO 里的 Kotlin 循环/SQLite 查询无法被立即取消，
         // 并发跑多份快照只会争抢 CPU；改为串行执行并在结束后补跑一次最新状态。
         if (refreshJob?.isActive == true) {
             // init 与 onForeground 会在启动瞬间重复触发刷新；短时间内忽略重复请求，避免跑第二份快照。
-            if (android.os.SystemClock.elapsedRealtime() - refreshStartedAt >= REFRESH_DUPLICATE_IGNORE_MS) {
+            // 观看记录变更必须强制排队，否则退出播放后刚写入的进度可能因快照已开始而被丢弃。
+            if (forceQueue ||
+                android.os.SystemClock.elapsedRealtime() - refreshStartedAt >= REFRESH_DUPLICATE_IGNORE_MS
+            ) {
                 refreshQueued = true
             }
             return

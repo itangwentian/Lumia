@@ -411,7 +411,7 @@ class MainActivity : ComponentActivity() {
             actions += getString(R.string.home_manual_add) to { showManualAddDialog() }
         }
         actions += getString(R.string.home_rescan) to { viewModel.rescan() }
-        if (visibleGroupHeaders().size > MIN_GROUP_SORT_COUNT) {
+        if (visibleGroupHeaders().size >= MIN_GROUP_SORT_COUNT) {
             actions += getString(R.string.home_group_sort) to { showGroupSortDialog() }
         }
         actions += getString(R.string.home_settings) to { SettingsActivity.start(this) }
@@ -462,7 +462,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun showGroupSortDialog() {
         val headers = visibleGroupHeaders()
-        if (headers.size <= MIN_GROUP_SORT_COUNT) return
+        if (headers.size < MIN_GROUP_SORT_COUNT) return
         val entries = headers.map { GroupSortEntry(it.key, it.title) }.toMutableList()
         val initialOrder = entries.map { it.key }
         val content = layoutInflater.inflate(R.layout.dialog_group_sort, null)
@@ -1046,7 +1046,7 @@ class MainActivity : ComponentActivity() {
         const val REQUEST_LOCAL_NETWORK = 1001
         const val KEY_SCROLL_POSITION = "scroll_position"
 
-        /** 可见分组数量超过该值（大于 2 个分组）时才在选项菜单显示分组排序。 */
+        /** 可见分组数量大于 1（至少 2 个分组）时才在选项菜单显示分组排序。 */
         const val MIN_GROUP_SORT_COUNT = 2
         /** 分组排序弹窗列表最多占屏幕高度的比例，超出后滚动。 */
         const val MAX_GROUP_SORT_HEIGHT_RATIO = 0.62f

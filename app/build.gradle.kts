@@ -37,8 +37,8 @@ android {
         applicationId = "com.dlna.tvplayer"
         minSdk = 22
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.2.14"
+        versionCode = 17
+        versionName = "0.2.15"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")

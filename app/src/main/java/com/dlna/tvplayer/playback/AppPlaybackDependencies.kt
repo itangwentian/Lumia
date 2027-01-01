@@ -31,6 +31,8 @@ import com.dlna.tvplayer.playback.format.VideoFormatProber
 import com.dlna.tvplayer.settings.AppSettings
 import com.dlna.tvplayer.settings.ColorOutputOverrideStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -57,6 +59,9 @@ class AppPlaybackDependencies(
     private val capabilitiesDetector = DeviceCapabilitiesDetector(AndroidDeviceSystemQuery(appContext))
     /** 记录载入时的真实资源地址，避免播放期间媒体行被扫描原地改成别的文件后把进度写错。 */
     private val loadedResourceUrls = ConcurrentHashMap<Long, String>()
+
+    /** 进度写入串行化，避免快速切集或退出时的多个并发保存相互覆盖。 */
+    private val progressWriteMutex = Mutex()
 
     override fun createEngine(): PlayerEngine = LibVlcEngine(appContext)
 
@@ -99,15 +104,17 @@ class AppPlaybackDependencies(
     }
 
     override suspend fun saveProgress(mediaId: Long, positionMs: Long, durationMs: Long) {
+        if (mediaId <= 0) return
         withContext(Dispatchers.IO) {
-            if (mediaId <= 0) return@withContext
-            watchStore.save(
-                mediaId,
-                positionMs,
-                durationMs,
-                System.currentTimeMillis(),
-                loadedResourceUrls[mediaId],
-            )
+            progressWriteMutex.withLock {
+                watchStore.save(
+                    mediaId,
+                    positionMs,
+                    durationMs,
+                    System.currentTimeMillis(),
+                    loadedResourceUrls[mediaId],
+                )
+            }
         }
     }
 
