@@ -36,6 +36,7 @@ Lumia（应用内显示名「Lumia · 流映」）是一个为 Android TV 与电
 - 视频数不超过 4 个的小目录自动逐级向上合并，避免碎片化分组；组顺序按影片首次出现，组内按文件名自然升序，同一影片只出现一次。
 - 封面优先使用 DLNA 提供的 `albumArtURI`；缺失时按清洗后的片名与年份检索豆瓣、猫眼、爱奇艺、B 站、优酷等站点封面，多站评分后仅下载达标的 HTTPS 海报，失败则显示带片名、年份、分辨率的本地占位卡。
 - 元数据与封面缓存持久化：抓取失败不会删除或覆盖已有资料，重新扫描媒体库或手动更新也不清空已抓取成果；同一影片连续 50 次未匹配才回收缓存，任一来源匹配成功立即归零计数。
+- **首页分组排序**：当首页有 3 个或以上可见目录分组时，可从「选项」菜单打开「分组排序」，用遥控器自定义各目录分组的上下顺序；只调整分组顺序，不改变组内影片顺序，返回或关闭弹窗时自动保存，新分组会排在已保存顺序之后。
 - 「ADULT」目录（忽略大小写与首尾空白）及其所有子目录默认隐藏，仅当焦点位于主页影视列表第一列时，在列表底部快速连按 8 次下键提示“继续按开启”后再连按 4 次解锁；其中影片只显示原始文件名，不解析中文名、不采用网络元数据标题。
 - 全部操作可由普通五向遥控器完成：焦点放大与亮色描边、网格保持列号、刷新时保留焦点、返回首页恢复滚动位置。
 - 提供 TV 横幅、Leanback 启动入口与标准 Android 启动器入口。
@@ -113,6 +114,12 @@ Lumia（应用内显示名「Lumia · 流映」）是一个为 Android TV 与电
 - 目录名为 `ADULT`（不区分大小写，忽略首尾空格）的目录及其所有子目录在首页海报墙中默认隐藏；媒体源目录仍可直接浏览和播放。
 - 如需显示：回到首页影片海报网格，将焦点移动到**第一列**，在列表底部快速连续按 **8 次下键**；出现「继续按开启」提示后，再快速连续按 **4 次下键**，看到「已开启隐藏视频」即表示解锁。
 - 解锁后，私密目录会出现在首页分组中；其中影片只显示原始文件名，不解析中文片名、不抓取网络元数据或在线海报。重新启动应用后默认再次隐藏，需要时重复上述操作。
+
+#### 首页分组排序
+
+1. 首页存在 3 个或以上可见目录分组时，按遥控器「选项」键 →「分组排序」打开排序弹窗。
+2. 用上下键移动焦点，按确认键选中分组；选中后用上下键移动它，再按确认键完成本次调整。
+3. 按返回键或关闭弹窗自动保存。排序只影响首页目录分组的显示顺序，不改变组内影片顺序；以后新增的分组会自动追加到已保存顺序之后。
 
 ### 快速开始
 
@@ -247,6 +254,7 @@ Lumia is a DLNA/DMP playback client for Android TV and TV boxes. **No account, n
 - Folders with 4 or fewer videos are merged upward level by level to avoid fragmented groups. Groups keep the order in which their videos first appear, and videos inside a group are sorted by natural filename order without duplicates.
 - Covers prefer the `albumArtURI` provided by DLNA. When missing, the app searches Douban, Maoyan, iQiyi, Bilibili, Youku, and other sites using the cleaned title and year, scores candidates across sites, and only downloads HTTPS posters above the threshold; otherwise it shows a local placeholder card with title, year, and resolution.
 - Metadata and cover caches are persistent: failed fetches never delete or overwrite existing data, and rescanning or manually refreshing keeps what has already been fetched. A cache entry is only reclaimed after 50 consecutive misses for the same video, and any successful match resets the counter to zero.
+- **Home group ordering**: when the home screen has 3 or more visible directory groups, open **Group ordering** from the **Options** menu to customize their vertical order with the remote. Only group order changes; the order of videos inside each group is unchanged. The order is saved when the dialog is closed or dismissed, and new groups are appended after the saved order.
 - The "ADULT" folder (case-insensitive, trimmed) and all its subdirectories are hidden by default. Only when focus is in the first column of the home video grid, press Down 8 times quickly at the bottom of the list until prompted, then 4 more times to unlock. Videos inside only show their original file names, with no Chinese title parsing or online metadata titles.
 - The whole app is operable with a regular five-way remote: focused items scale up with a bright outline, grids keep the column index, refreshes preserve focus, and returning home restores the scroll position.
 - Includes a TV banner, a Leanback launcher entry, and a standard Android launcher entry.
@@ -324,6 +332,12 @@ Lumia is a DLNA/DMP playback client for Android TV and TV boxes. **No account, n
 - A directory named `ADULT` (case-insensitive, with surrounding whitespace ignored) and all of its descendants are hidden from the home poster wall by default; they remain directly browseable and playable from Media Sources.
 - To display them, return to the home poster grid, move focus to the **first column**, and quickly press **Down 8 times** at the bottom of the list. When **Continue pressing to enable** appears, quickly press **Down 4 more times**. **Hidden videos enabled** confirms that the directory is unlocked.
 - Once unlocked, private-directory groups appear on the home screen. Their videos show only the original filename; Chinese title parsing, online metadata, and online posters are disabled. The app hides them again after restart, so repeat the sequence when needed.
+
+#### Home group ordering
+
+1. When 3 or more visible directory groups exist on the home screen, press **Options** → **Group ordering** to open the ordering dialog.
+2. Use Up/Down to move focus and press OK to select a group. While selected, use Up/Down to move it, then press OK again to finish that adjustment.
+3. Press Back or close the dialog to save automatically. Ordering changes only the display order of directory groups, not the order of videos within a group; newly added groups are appended after the saved order.
 
 ### Quick Start
 
