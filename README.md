@@ -123,6 +123,13 @@ Lumia（应用内显示名「Lumia · 流映」）是一个为 Android TV 与电
 
 ### 快速开始
 
+#### 拖拽转码为电视兼容格式
+
+- Windows 用户可将一个或多个视频文件直接拖到 [`tools/transcode_for_tv.bat`](tools/transcode_for_tv.bat) 上运行。脚本需要系统 PATH 中存在 `ffmpeg.exe`，不会覆盖原文件。
+- 输出文件放在每个源文件旁的 `TV_Converted` 目录，统一为 1080p、H.264 8-bit、BT.709 SDR、AAC 双声道、MP4（`faststart`），适合大多数电视直接播放；超宽或超高视频会等比缩放并补黑边。
+- 脚本会检测 HDR10、HLG 与 Dolby Vision。HDR/DV 片源优先使用 FFmpeg 的 `libplacebo` 进行 SDR 色调映射；没有该滤镜时使用 `zscale + tonemap` 备用路径。SDR 片源不重复做色调映射。
+- 该批处理只保留第一条视频和第一条音轨，不写入字幕流；字幕可继续通过播放器的外挂/在线字幕功能使用。转码结果请在目标电视上抽查，尤其是 Dolby Vision P5/P7 片源和音频兼容性。
+
 #### 环境要求
 
 - JDK 17
@@ -340,6 +347,13 @@ Lumia is a DLNA/DMP playback client for Android TV and TV boxes. **No account, n
 3. Press Back or close the dialog to save automatically. Ordering changes only the display order of directory groups, not the order of videos within a group; newly added groups are appended after the saved order.
 
 ### Quick Start
+
+#### Drag-and-drop TV transcoding
+
+- On Windows, drag one or more video files onto [`tools/transcode_for_tv.bat`](tools/transcode_for_tv.bat). `ffmpeg.exe` must be available on `PATH`; source files are never overwritten.
+- Each source directory receives a `TV_Converted` folder containing a 1080p H.264 8-bit BT.709 SDR, stereo AAC, MP4 output with `faststart`, suitable for direct playback on most TVs. Ultra-wide or ultra-tall sources are scaled proportionally and padded with black bars.
+- The batch file detects HDR10, HLG, and Dolby Vision. HDR/DV sources prefer FFmpeg's `libplacebo` SDR tone mapping and fall back to `zscale + tonemap` when unavailable. SDR sources are not tone-mapped again.
+- Only the first video stream and first audio track are kept; subtitle streams are omitted. Use external or online subtitles in the player when needed. Test the result on the target TV, especially for Dolby Vision P5/P7 sources and unusual audio formats.
 
 #### Requirements
 
