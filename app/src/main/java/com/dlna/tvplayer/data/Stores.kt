@@ -388,9 +388,13 @@ class MediaStore(
      * 继续观看：已播满 30 秒且未到 95% 的影片，按最近更新时间倒序。
      * 观看记录以 resource_url 关联真实文件，DLNA object_id 漂移或媒体行重建后仍指向真正播放过的影片；
      * 同一文件在重复目录树中存在多行时取最小 id 作为代表行。
+     * 默认返回全部符合条件记录，由首页在过滤隐藏分组与去重后再截取展示上限，
+     * 避免隐藏分组或已看完记录占满截断名额导致可见历史丢失。
      */
-    fun continueWatching(limit: Int = WatchStore.MAX_RECENT): List<ContinueItem> =
-        db.rawQuery(
+    fun continueWatching(limit: Int? = null): List<ContinueItem> {
+        val limitClause = if (limit != null) "\nLIMIT ?" else ""
+        val args = limit?.let { arrayOf(it.toString()) }
+        return db.rawQuery(
             """
             SELECT ${COLUMNS.joinToString(",") { "m.$it" }}, w.position_ms, w.duration_ms, w.updated_at
             FROM ${MediaSchema.TABLE_WATCH} w
@@ -412,10 +416,9 @@ class MediaStore(
               AND w.duration_ms > 0
               AND w.position_ms * 100 / w.duration_ms < 95
               AND m.is_container = 0
-            ORDER BY updated_at DESC
-            LIMIT ?
+            ORDER BY updated_at DESC$limitClause
             """.trimIndent(),
-            arrayOf(limit.toString()),
+            args,
         ).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
@@ -428,6 +431,7 @@ class MediaStore(
                 }
             }
         }
+    }
 
     /** 轻量视频候选行：排序与 [recentVideos] 一致，供首页先做目录过滤与去重，再按需加载展示影片的完整字段。 */
     fun videoCandidates(deviceId: Long? = null): List<VideoCandidate> {
@@ -677,17 +681,19 @@ class WatchStore(private val db: SQLiteDatabase) {
                 if (url == null) putNull("resource_url") else put("resource_url", url)
             }
             db.insertWithOnConflict(MediaSchema.TABLE_WATCH, null, values, SQLiteDatabase.CONFLICT_REPLACE)
-            // 超出上限时只保留最近播放的记录，移除更旧的记录。
+            // 只清理多余的看完/观看不足 30 秒等非续播记录；未看完且已满 30 秒的记录保留，
+            // 避免看完的影片或短暂打开过的影片把真正的继续观看历史挤出保留名额。
             db.execSQL(
                 """
                 DELETE FROM ${MediaSchema.TABLE_WATCH}
-                WHERE media_id NOT IN (
-                    SELECT media_id FROM ${MediaSchema.TABLE_WATCH}
-                    ORDER BY updated_at DESC, media_id DESC
-                    LIMIT ?
-                )
+                WHERE NOT (${RESUME_ELIGIBLE_SQL})
+                  AND media_id NOT IN (
+                      SELECT media_id FROM ${MediaSchema.TABLE_WATCH}
+                      WHERE NOT (${RESUME_ELIGIBLE_SQL})
+                      ORDER BY updated_at DESC, media_id DESC
+                      LIMIT $MAX_NON_RESUME_HISTORY
+                  )
                 """.trimIndent(),
-                arrayOf<Any>(MAX_RECENT),
             )
             db.setTransactionSuccessful()
         } finally {
@@ -760,8 +766,14 @@ class WatchStore(private val db: SQLiteDatabase) {
     )
 
     companion object {
-        /** 最近播放最多保留的条数。 */
+        /** 继续观看最多展示的条数。 */
         const val MAX_RECENT = 10
+
+        /** 看完或观看不足 30 秒等非续播记录最多保留的条数，不挤占继续观看记录。 */
+        const val MAX_NON_RESUME_HISTORY = 20
+
+        private const val RESUME_ELIGIBLE_SQL =
+            "duration_ms > 0 AND position_ms >= 30000 AND position_ms * 100 / duration_ms < 95"
 
         private val WATCH_COLUMNS = arrayOf("media_id", "position_ms", "duration_ms", "updated_at")
     }

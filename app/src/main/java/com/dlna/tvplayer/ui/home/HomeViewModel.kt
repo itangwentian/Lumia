@@ -78,6 +78,8 @@ data class HomeUiState(
     val coversUpdating: Set<Long> = emptySet(),
     /** 本次进程内已解锁成人分组；仅存内存，重启应用后恢复默认隐藏。 */
     val adultUnlocked: Boolean = false,
+    /** 已保存的分组排序（目录分组 key 顺序），未记录的分组按默认顺序排在后面。 */
+    val groupOrder: List<String> = emptyList(),
 )
 
 sealed class HomeEvent {
@@ -106,7 +108,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val container: AppContainer = (application as TvPlayerApp).container
 
-    private val _uiState = MutableStateFlow(HomeUiState())
+    private val _uiState = MutableStateFlow(
+        HomeUiState(groupOrder = container.settings.homeGroupOrder),
+    )
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
 
     private val _events = MutableSharedFlow<HomeEvent>(extraBufferCapacity = 4)
@@ -224,6 +228,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.value = _uiState.value.copy(adultUnlocked = true)
         // 锁定状态下的启动快照跳过隐藏分组封面；解锁后立即补算隐藏内容的封面引用与目标。
         refreshLibrary()
+    }
+
+    /** 保存首页分组排序并立即刷新列表顺序。 */
+    fun saveGroupOrder(order: List<String>) {
+        if (_uiState.value.groupOrder == order) return
+        container.settings.homeGroupOrder = order
+        _uiState.value = _uiState.value.copy(groupOrder = order)
     }
 
     /** 进入媒体源浏览；未选中设备时提示。 */

@@ -56,6 +56,7 @@ data class DirectoryGroup(
 object HomeListBuilder {
 
     const val COLUMNS = 6
+    const val GROUP_KEY_PREFIX = "header-dir-"
     private const val ROOT_PARENT_ID = "0"
     private const val ROOT_DIRECTORY_TITLE = "根目录"
     private const val UNKNOWN_DIRECTORY_TITLE = "未分类"
@@ -234,14 +235,21 @@ object HomeListBuilder {
             val targetKey = finalTarget(directKey)
             merged.getOrPut(targetKey) { mutableListOf() }.add(media)
         }
+        val groupOrder = HashMap<String, Int>(state.groupOrder.size)
+        state.groupOrder.forEachIndexed { index, key ->
+            if (key !in groupOrder) groupOrder[key] = index
+        }
         return merged.map { (key, videos) ->
             DirectoryGroup(
-                key = "header-dir-$key",
+                key = "$GROUP_KEY_PREFIX$key",
                 title = directoryGroupTitle(state, key),
                 videos = videos.sortedWith(FileNameOrder.comparatorOf { it.title }),
                 hidden = isHiddenDirectoryKey(state.directoryTitles, state.directoryParents, key),
             )
-        }.sortedBy { it.hidden }
+        }.sortedWith(
+            compareBy<DirectoryGroup> { groupOrder[it.key] ?: Int.MAX_VALUE }
+                .thenBy { it.hidden }
+        )
     }
 
     /**

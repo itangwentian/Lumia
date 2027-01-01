@@ -45,6 +45,7 @@ class HomeListBuilderTest {
         continueItems: List<ContinueItem> = emptyList(),
         scanning: ScanProgress? = null,
         adultUnlocked: Boolean = false,
+        groupOrder: List<String> = emptyList(),
     ) = HomeUiState(
         discovery = discovery,
         devices = devices.map { name ->
@@ -61,6 +62,7 @@ class HomeListBuilderTest {
         directoryTitles = directories,
         directoryParents = directoryParents,
         adultUnlocked = adultUnlocked,
+        groupOrder = groupOrder,
     )
 
     @Test
@@ -717,5 +719,56 @@ class HomeListBuilderTest {
         val playlist = HomeListBuilder.groupVideosOf(listOf(aggregateCopy), directories, parents, aggregateCopy)
 
         assertEquals(listOf(99L), playlist.map { it.id })
+    }
+
+    @Test
+    fun `已保存的分组顺序优先展示且未排序的新分组排在后面`() {
+        val all = listOf(
+            1L, 2L, 3L, 4L, 5L,
+            6L, 7L, 8L, 9L, 10L,
+            11L, 12L, 13L, 14L, 15L,
+        ).map { video(it, "V$it", parentId = if (it <= 5) "10" else if (it <= 10) "11" else "12") }
+        val directories = mapOf("1:10" to "电影", "1:11" to "电视剧", "1:12" to "纪录片")
+
+        val groups = HomeListBuilder.directoryGroups(
+            state(
+                all = all,
+                directories = directories,
+                groupOrder = listOf("header-dir-1:12", "header-dir-1:10"),
+            ),
+        )
+
+        assertEquals(listOf("纪录片", "电影", "电视剧"), groups.map { it.title })
+        assertEquals(listOf("header-dir-1:12", "header-dir-1:10", "header-dir-1:11"), groups.map { it.key })
+        // 仅分组顺序变化，组内影片仍按文件名自然升序
+        assertEquals((11L..15L).toList(), groups[0].videos.map { it.id })
+    }
+
+    @Test
+    fun `隐藏分组解锁后按保存顺序参与排序且锁定时不出现在首页`() {
+        val all = listOf(
+            1L, 2L, 3L, 4L, 5L,
+            6L, 7L, 8L, 9L, 10L,
+            11L, 12L, 13L, 14L, 15L,
+        ).map { video(it, "V$it", parentId = if (it <= 5) "10" else if (it <= 10) "11" else "20") }
+        val directories = mapOf("1:10" to "电影", "1:11" to "电视剧", "1:20" to "Adult")
+        val groupOrder = listOf("header-dir-1:20", "header-dir-1:10", "header-dir-1:11")
+
+        val locked = HomeListBuilder.build(
+            state(all = all, directories = directories, groupOrder = groupOrder),
+        )
+        assertEquals(
+            listOf("电影", "电视剧"),
+            locked.filterIsInstance<HomeListItem.Header>().map { it.title },
+        )
+
+        val unlocked = HomeListBuilder.build(
+            state(all = all, directories = directories, groupOrder = groupOrder, adultUnlocked = true),
+        )
+        assertEquals(
+            listOf("Adult", "电影", "电视剧"),
+            unlocked.filterIsInstance<HomeListItem.Header>().map { it.title },
+        )
+        assertTrue(unlocked.filterIsInstance<HomeListItem.Header>().first().hidden)
     }
 }

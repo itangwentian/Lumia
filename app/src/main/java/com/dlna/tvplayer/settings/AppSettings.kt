@@ -3,6 +3,7 @@ package com.dlna.tvplayer.settings
 import android.content.Context
 import com.dlna.tvplayer.BuildConfig
 import com.dlna.tvplayer.playback.color.ColorOutputMode
+import org.json.JSONArray
 
 /** 应用设置（OpenSubtitles 凭据等），仅本地 SharedPreferences。 */
 class AppSettings(context: Context) {
@@ -46,6 +47,25 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(KEY_HOME_BACKDROP_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_HOME_BACKDROP_ENABLED, value).apply()
 
+    /** 首页分组排序：按保存的目录分组 key 顺序展示，未记录的新分组排在后面。 */
+    var homeGroupOrder: List<String>
+        get() {
+            val raw = prefs.getString(KEY_HOME_GROUP_ORDER, null) ?: return emptyList()
+            return runCatching {
+                val array = JSONArray(raw)
+                buildList {
+                    for (i in 0 until array.length()) {
+                        array.optString(i).takeIf { it.isNotEmpty() }?.let(::add)
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
+        set(value) {
+            val array = JSONArray()
+            value.forEach(array::put)
+            prefs.edit().putString(KEY_HOME_GROUP_ORDER, array.toString()).apply()
+        }
+
     private companion object {
         const val KEY_API_KEY = "opensubtitles_api_key"
         const val KEY_PRIVACY = "subtitle_privacy_accepted"
@@ -54,5 +74,6 @@ class AppSettings(context: Context) {
         const val KEY_DETAIL_PAGE_ENABLED = "detail_page_enabled"
         const val KEY_POSTER_SCREENSAVER_ENABLED = "poster_screensaver_enabled"
         const val KEY_HOME_BACKDROP_ENABLED = "home_backdrop_enabled"
+        const val KEY_HOME_GROUP_ORDER = "home_group_order"
     }
 }

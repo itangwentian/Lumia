@@ -18,6 +18,7 @@ import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.doOnLayout
@@ -410,6 +411,9 @@ class MainActivity : ComponentActivity() {
             actions += getString(R.string.home_manual_add) to { showManualAddDialog() }
         }
         actions += getString(R.string.home_rescan) to { viewModel.rescan() }
+        if (visibleGroupHeaders().size > MIN_GROUP_SORT_COUNT) {
+            actions += getString(R.string.home_group_sort) to { showGroupSortDialog() }
+        }
         actions += getString(R.string.home_settings) to { SettingsActivity.start(this) }
         showActionMenu(actions)
     }
@@ -443,6 +447,116 @@ class MainActivity : ComponentActivity() {
             }
         }
         dialog.setOnShowListener { list.getChildAt(0)?.requestFocus() }
+        dialog.show()
+    }
+
+    /** 当前首页实际展示的目录分组标题（隐藏分组仅解锁后才在列表中）。 */
+    private fun visibleGroupHeaders(): List<HomeListItem.Header> =
+        homeAdapter.currentList
+            .filterIsInstance<HomeListItem.Header>()
+            .filter { it.key.startsWith(HomeListBuilder.GROUP_KEY_PREFIX) }
+
+    /**
+     * 分组排序弹窗：上下选择分组，确定键选中；选中后上下调整顺序，再次确定完成一次排序；
+     * 返回键或关闭弹窗时自动保存排序。只调整分组顺序，不改变组内影片顺序。
+     */
+    private fun showGroupSortDialog() {
+        val headers = visibleGroupHeaders()
+        if (headers.size <= MIN_GROUP_SORT_COUNT) return
+        val entries = headers.map { GroupSortEntry(it.key, it.title) }.toMutableList()
+        val initialOrder = entries.map { it.key }
+        val content = layoutInflater.inflate(R.layout.dialog_group_sort, null)
+        content.findViewById<TextView>(R.id.group_sort_title).text = getString(R.string.home_group_sort)
+        content.findViewById<TextView>(R.id.group_sort_hint).text = getString(R.string.home_group_sort_hint)
+        val scroll = content.findViewById<ScrollView>(R.id.group_sort_scroll)
+        val list = content.findViewById<LinearLayout>(R.id.group_sort_list)
+        val pickedSuffix = getString(R.string.home_group_sort_picked)
+        val rows = ArrayList<View>(entries.size)
+        entries.forEach { _ ->
+            val row = layoutInflater.inflate(R.layout.item_options_menu_row, list, false)
+            row.setBackgroundResource(R.drawable.option_row_sort_bg)
+            rows += row
+            list.addView(row)
+        }
+        var focusIndex = 0
+        var pickedIndex: Int? = null
+        val dialog = Dialog(this, R.style.Theme_TvPlayer_Dialog)
+
+        fun updateRows() {
+            entries.forEachIndexed { index, entry ->
+                val title = rows[index].findViewById<TextView>(R.id.option_row_title)
+                title.text = if (pickedIndex == index) entry.title + pickedSuffix else entry.title
+                rows[index].isSelected = pickedIndex == index
+            }
+            rows.getOrNull(focusIndex)?.let { row ->
+                if (!row.isFocused) row.requestFocus()
+            }
+        }
+
+        fun togglePick(index: Int) {
+            focusIndex = index
+            pickedIndex = if (pickedIndex == null) index else null
+            updateRows()
+        }
+
+        fun movePicked(delta: Int) {
+            val from = pickedIndex ?: return
+            val to = (from + delta).coerceIn(0, entries.lastIndex)
+            if (to == from) return
+            entries.add(to, entries.removeAt(from))
+            pickedIndex = to
+            focusIndex = to
+            updateRows()
+        }
+
+        fun moveFocus(delta: Int) {
+            focusIndex = (focusIndex + delta).coerceIn(0, entries.lastIndex)
+            updateRows()
+        }
+
+        rows.forEachIndexed { index, row ->
+            row.setOnClickListener { togglePick(index) }
+        }
+        dialog.setOnKeyListener { _, keyCode, event ->
+            val down = event.action == KeyEvent.ACTION_DOWN
+            when (keyCode) {
+                KeyEvent.KEYCODE_BACK -> {
+                    if (event.action == KeyEvent.ACTION_UP) dialog.dismiss()
+                    true
+                }
+
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (down) {
+                        val delta = if (keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1
+                        if (pickedIndex != null) movePicked(delta) else moveFocus(delta)
+                    }
+                    true
+                }
+
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    if (down) togglePick(focusIndex)
+                    true
+                }
+
+                else -> false
+            }
+        }
+        dialog.setContentView(content)
+        dialog.setCanceledOnTouchOutside(true)
+        var saved = false
+        dialog.setOnDismissListener {
+            if (saved) return@setOnDismissListener
+            saved = true
+            val order = entries.map { it.key }
+            if (order != initialOrder) viewModel.saveGroupOrder(order)
+        }
+        dialog.setOnShowListener {
+            val maxHeight = (resources.displayMetrics.heightPixels * MAX_GROUP_SORT_HEIGHT_RATIO).toInt()
+            if (scroll.height > maxHeight) {
+                scroll.layoutParams = scroll.layoutParams.apply { height = maxHeight }
+            }
+            updateRows()
+        }
         dialog.show()
     }
 
@@ -793,6 +907,7 @@ class MainActivity : ComponentActivity() {
         if (previous === state) return false
         if (previous.adultUnlocked != state.adultUnlocked) return true
         if (previous.allVideos !== state.allVideos) return true
+        if (previous.groupOrder != state.groupOrder) return true
         if (previous.continueWatching !== state.continueWatching) return true
         if (previous.directoryTitles !== state.directoryTitles) return true
         if (previous.directoryParents !== state.directoryParents) return true
@@ -925,9 +1040,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private data class GroupSortEntry(val key: String, val title: String)
+
     private companion object {
         const val REQUEST_LOCAL_NETWORK = 1001
         const val KEY_SCROLL_POSITION = "scroll_position"
+
+        /** 可见分组数量超过该值（大于 2 个分组）时才在选项菜单显示分组排序。 */
+        const val MIN_GROUP_SORT_COUNT = 2
+        /** 分组排序弹窗列表最多占屏幕高度的比例，超出后滚动。 */
+        const val MAX_GROUP_SORT_HEIGHT_RATIO = 0.62f
 
         /** 列表底部连按几次下键后提示“继续按开启”，实际解锁还需再按的确认次数。 */
         const val ADULT_UNLOCK_HINT_PRESS_COUNT = 8

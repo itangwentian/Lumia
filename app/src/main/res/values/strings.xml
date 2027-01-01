@@ -15,6 +15,9 @@
     <string name="home_all">全部影片</string>
     <string name="home_library">媒体源</string>
     <string name="home_settings">设置</string>
+    <string name="home_group_sort">分组排序</string>
+    <string name="home_group_sort_hint">上下选择分组，确定键选中；选中后上下调整顺序，再次确定完成；返回自动保存</string>
+    <string name="home_group_sort_picked">（排序中）</string>
     <string name="home_refresh">刷新</string>
     <string name="home_searching">正在搜刮…</string>
     <string name="home_scanning">索引中 %1$d 条</string>
