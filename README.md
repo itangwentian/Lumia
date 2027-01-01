@@ -87,6 +87,33 @@ Lumia（应用内显示名「Lumia · 流映」）是一个为 Android TV 与电
 - 时间轴校准 ±60 秒（步长 0.5 秒），偏移随影片保存。
 - 隐私说明：仅发送片名、年份、季集与语言偏好，不上传视频、局域网地址、完整路径与观看记录。
 
+### 重点功能使用说明
+
+#### 字幕搜索
+
+1. 播放影片时按遥控器「菜单」键，打开字幕与音轨面板。
+2. 选择「在线搜索字幕」；首次使用会显示隐私说明，确认后按片名、年份、季集和语言偏好检索 OpenSubtitles。
+3. 选择结果后自动下载、解压、校验并挂载字幕，播放进度不变；压缩包内有多个候选时，先按季集和语言筛选，仍不唯一时由用户选择。
+4. 可在「已下载」中离线复用字幕；左右键以 0.5 秒为步长调整字幕时间，偏移会按影片保存。字幕服务凭据在「首页 → 选项 → 设置」中配置。
+
+#### 自动元数据
+
+- 扫描到影片后，应用从文件名提取片名、年份、季集和别名，自动匹配 TMDB 与豆瓣资料，并在后台缓存匹配结果。
+- 匹配成功后，首页卡片和详情页可显示片名、原名、年份、评分、时长、类型、主演、简介及横版背景；点击影片默认先进入介绍页，可在设置中关闭「显示影视介绍页」改为直接播放。
+- 自动匹配失败不会覆盖已有资料。需要重新识别时，可在首页对影片打开选项菜单并选择「更新当前视频元数据」；成人私密目录中的影片不会进行中文标题解析或网络元数据匹配。
+
+#### 海报抓取与显示
+
+- 海报优先级为：已保存缓存 → DLNA `albumArtURI` → TMDB/豆瓣等影视资料中的海报 → 豆瓣、猫眼、爱奇艺、B 站、优酷等站点的候选海报 → DLNA 缩略图/视频截帧 → 本地占位卡。
+- 在线抓取会根据片名、别名、年份、季集和时长对候选进行匹配与质量筛选，仅下载 HTTPS 图片；网络不可用或没有可靠候选时，保留已有海报并显示片名、年份和分辨率占位卡。
+- 首页使用竖版 2:3 海报，详情页使用横版背景；缓存持久化，重新扫描不会清空已成功抓取的海报。主页当前选中影片的横版海报还可作为模糊背景，开关位于「设置 → 主页预览影视海报」。
+
+#### 私密目录与显示方法
+
+- 目录名为 `ADULT`（不区分大小写，忽略首尾空格）的目录及其所有子目录在首页海报墙中默认隐藏；媒体源目录仍可直接浏览和播放。
+- 如需显示：回到首页影片海报网格，将焦点移动到**第一列**，在列表底部快速连续按 **8 次下键**；出现「继续按开启」提示后，再快速连续按 **4 次下键**，看到「已开启隐藏视频」即表示解锁。
+- 解锁后，私密目录会出现在首页分组中；其中影片只显示原始文件名，不解析中文片名、不抓取网络元数据或在线海报。重新启动应用后默认再次隐藏，需要时重复上述操作。
+
 ### 快速开始
 
 #### 环境要求
@@ -270,6 +297,33 @@ Lumia is a DLNA/DMP playback client for Android TV and TV boxes. **No account, n
 - Archive extraction, unified UTF-8 conversion (BOM / UTF-8 / GB18030 / Big5 detection), atomic writes, and safety checks. Subtitle cache is capped at 100 MB and supports offline reuse.
 - Timeline calibration of ±60 seconds (0.5-second steps), with the offset saved per video.
 - Privacy: only title, year, season/episode, and language preference are sent; videos, LAN addresses, full paths, and watch history are never uploaded.
+
+### Feature Guide
+
+#### Subtitle search
+
+1. While a video is playing, press **Menu** to open the subtitle and audio-track panel.
+2. Choose **Search Subtitles Online**. The first search shows a privacy notice; after confirmation, OpenSubtitles is queried by title, year, season/episode, and language preference.
+3. Select a result to download, extract, validate, and mount it automatically without changing playback position. If an archive contains multiple candidates, season/episode and language are used first; the user chooses when it is still ambiguous.
+4. Reuse downloaded subtitles from **Downloaded** while offline. Use Left/Right to adjust timing in 0.5-second steps; the offset is saved per video. Configure service credentials at **Home → Options → Settings**.
+
+#### Automatic metadata
+
+- After a video is indexed, the app extracts its title, year, season/episode, and aliases from the filename, then matches TMDB and Douban metadata and caches the result in the background.
+- Successful matches can provide the title, original title, year, rating, runtime, genres, cast, synopsis, and landscape backdrop on the home card and detail page. Videos open on the detail page by default; disable **Show detail page** in Settings to play directly.
+- A failed match never overwrites existing data. To identify a title again, open the video's Options menu on the home screen and choose **Update current video metadata**. Videos in private directories skip Chinese title parsing and online metadata matching.
+
+#### Poster fetching and display
+
+- Poster priority is: saved cache → DLNA `albumArtURI` → TMDB/Douban poster data → candidates from Douban, Maoyan, iQiyi, Bilibili, Youku, and similar sources → DLNA thumbnail/video frame → local placeholder card.
+- Online fetching scores candidates using title, aliases, year, season/episode, and runtime, and downloads only HTTPS images. When offline or no reliable candidate is found, an existing poster is kept; otherwise a placeholder shows the title, year, and resolution.
+- The home screen uses 2:3 portrait posters and the detail page uses a landscape backdrop. Caches survive rescans. The selected video's landscape poster can also become the blurred home background; control it with **Settings → Home backdrop preview**.
+
+#### Private directories and how to display them
+
+- A directory named `ADULT` (case-insensitive, with surrounding whitespace ignored) and all of its descendants are hidden from the home poster wall by default; they remain directly browseable and playable from Media Sources.
+- To display them, return to the home poster grid, move focus to the **first column**, and quickly press **Down 8 times** at the bottom of the list. When **Continue pressing to enable** appears, quickly press **Down 4 more times**. **Hidden videos enabled** confirms that the directory is unlocked.
+- Once unlocked, private-directory groups appear on the home screen. Their videos show only the original filename; Chinese title parsing, online metadata, and online posters are disabled. The app hides them again after restart, so repeat the sequence when needed.
 
 ### Quick Start
 
