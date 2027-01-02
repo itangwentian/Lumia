@@ -10,6 +10,7 @@ import com.dlna.tvplayer.data.SubtitleOffsetStore
 import com.dlna.tvplayer.data.SubtitleStore
 import com.dlna.tvplayer.data.WatchStore
 import com.dlna.tvplayer.dlna.ContentDirectoryClient
+import com.dlna.tvplayer.dlna.DidlDeclaredSubtitle
 import com.dlna.tvplayer.dlna.LanHttpClient
 import com.dlna.tvplayer.dlna.ResourceSelector
 import com.dlna.tvplayer.playback.color.AndroidDeviceSystemQuery
@@ -30,6 +31,9 @@ import com.dlna.tvplayer.playback.format.VideoFormatInfo
 import com.dlna.tvplayer.playback.format.VideoFormatProber
 import com.dlna.tvplayer.settings.AppSettings
 import com.dlna.tvplayer.settings.ColorOutputOverrideStore
+import com.dlna.tvplayer.subtitle.SubtitleDownloadResult
+import com.dlna.tvplayer.subtitle.SubtitleRepository
+import com.dlna.tvplayer.ui.home.HomeListBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -45,6 +49,7 @@ class AppPlaybackDependencies(
     private val watchStore: WatchStore,
     private val subtitleStore: SubtitleStore,
     private val subtitleOffsetStore: SubtitleOffsetStore,
+    private val subtitleRepository: SubtitleRepository,
     private val contentDirectory: ContentDirectoryClient,
     private val settings: AppSettings,
     private val colorOverrides: ColorOutputOverrideStore,
@@ -70,7 +75,18 @@ class AppPlaybackDependencies(
         media.resourceUrl?.takeIf { it.isNotBlank() }?.let { loadedResourceUrls[mediaId] = it }
         val device = deviceStore.byId(media.deviceId)
         val watch = watchStore.find(mediaId)
-        val binding = subtitleStore.find(media.id, media.resourceUrl)
+        val existingBinding = subtitleStore.find(media.id, media.resourceUrl)
+        val sameNameSubtitles = sameGroupSubtitles(media)
+        val availableExternalSubtitles = (media.declaredSubtitles + sameNameSubtitles)
+            .distinctBy { it.url }
+        val autoBinding = if (existingBinding == null) {
+            availableExternalSubtitles.firstOrNull()?.let { candidate ->
+                (subtitleRepository.importDeclared(media.id, candidate) as? SubtitleDownloadResult.Success)?.binding
+            }
+        } else {
+            null
+        }
+        val binding = existingBinding ?: autoBinding ?: subtitleStore.find(media.id, media.resourceUrl)
         val mediaKey = SubtitleMediaKey.of(media.id, media.resourceUrl)
         val subtitleOffsetMs = subtitleOffsetStore.find(mediaKey) ?: binding?.offsetMs ?: 0L
         val resumePositionMs = watch?.positionMs ?: 0L
@@ -88,8 +104,53 @@ class AppPlaybackDependencies(
             subtitle = binding?.takeIf { it.enabled }?.copy(offsetMs = subtitleOffsetMs),
             hasSubtitleBinding = binding != null,
             subtitleOffsetMs = subtitleOffsetMs,
-            declaredSubtitles = media.declaredSubtitles,
+            declaredSubtitles = availableExternalSubtitles,
         )
+    }
+
+    /** 只从当前首页分组内的视频目录寻找同名字幕，不跨分组猜测。 */
+    private fun sameGroupSubtitles(media: com.dlna.tvplayer.data.StoredMedia): List<DidlDeclaredSubtitle> {
+        val group = HomeListBuilder.groupVideosOf(mediaStore, media)
+        val parents = group.map { it.deviceId to it.parentId }.distinct()
+        val siblings = parents.flatMap { (deviceId, parentId) -> mediaStore.children(deviceId, parentId) }
+        val videoStem = fileStem(media.title)
+        if (videoStem.isBlank()) return emptyList()
+        return siblings.asSequence()
+            .filter { it.id != media.id && !it.isContainer && !it.resourceUrl.isNullOrBlank() }
+            .filter { isSubtitleFile(it.title) || isSubtitleFile(it.resourceUrl.orEmpty()) }
+            .filter { subtitleStemMatches(videoStem, fileStem(it.title.ifBlank { it.resourceUrl.orEmpty() })) }
+            .map { DidlDeclaredSubtitle(url = it.resourceUrl.orEmpty()) }
+            .distinctBy { it.url }
+            .toList()
+    }
+
+    private fun subtitleStemMatches(videoStem: String, subtitleStem: String): Boolean =
+        subtitleStem == videoStem ||
+            subtitleStem.startsWith("$videoStem.") ||
+            subtitleStem.startsWith("${videoStem}_") ||
+            subtitleStem.startsWith("${videoStem} ")
+
+    private fun isSubtitleFile(value: String): Boolean {
+        val path = value.substringBefore('?').substringBefore('#').lowercase()
+        return SUBTITLE_EXTENSIONS.any { path.endsWith(".$it") }
+    }
+
+    private fun fileStem(value: String): String {
+        val name = value.substringBefore('?').substringBefore('#').substringAfterLast('/')
+            .trim()
+            .lowercase()
+        val extension = SUBTITLE_EXTENSIONS + VIDEO_EXTENSIONS
+        return extension.firstOrNull { name.endsWith(".$it") }
+            ?.let { name.removeSuffix(".$it") }
+            ?: name.substringBeforeLast('.', name)
+    }
+
+    private companion object {
+        const val TAG = "PlaybackDeps"
+        const val REFRESH_TIMEOUT_MS = 5000L
+        const val MAX_VARIANT_CANDIDATES = 6
+        val SUBTITLE_EXTENSIONS = setOf("srt", "ass", "ssa", "vtt", "sub")
+        val VIDEO_EXTENSIONS = setOf("mp4", "mkv", "avi", "mov", "webm", "ts", "m4v")
     }
 
     override suspend fun refreshResourceUrl(snapshot: PlaybackMediaSnapshot): String? {
@@ -240,9 +301,4 @@ class AppPlaybackDependencies(
         CompatibleVariantSelector.select(entry.resources, excludeUrl ?: snapshot.resourceUrl, probed)
     }
 
-    private companion object {
-        const val TAG = "PlaybackDeps"
-        const val REFRESH_TIMEOUT_MS = 5000L
-        const val MAX_VARIANT_CANDIDATES = 6
-    }
 }

@@ -145,6 +145,7 @@ class AppContainer(context: Context) {
                 watchStore = watchStore,
                 subtitleStore = subtitleStore,
                 subtitleOffsetStore = subtitleOffsetStore,
+                subtitleRepository = subtitleRepository,
                 contentDirectory = contentDirectory,
                 settings = settings,
                 colorOverrides = colorOutputOverrides,

@@ -21,6 +21,7 @@ import android.view.WindowManager
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.dlna.tvplayer.R
 import com.dlna.tvplayer.TvPlayerApp
@@ -129,6 +130,21 @@ class DetailActivity : ComponentActivity() {
     private var screensaverGroup: List<StoredMedia> = emptyList()
     private var originSnapshot: OriginSnapshot? = null
     private var activityResumed = false
+
+    private val playerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val nextId = result.data?.getLongExtra(PlayerActivity.RESULT_MEDIA_ID, 0L) ?: 0L
+        if (nextId <= 0L || nextId == mediaId) {
+            refreshPlayState()
+            return@registerForActivityResult
+        }
+        uiScope.launch {
+            val next = withContext(Dispatchers.IO) { container.mediaStore.byId(nextId) }
+            if (next != null && !isFinishing) bindMedia(next)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1055,7 +1071,7 @@ class DetailActivity : ComponentActivity() {
         if (mediaId <= 0L || playLaunching) return
         playLaunching = true
         binding.detailPlay.postDelayed({ playLaunching = false }, PLAY_START_LOCK_MS)
-        PlayerActivity.start(this, mediaId)
+        playerLauncher.launch(PlayerActivity.createIntent(this, mediaId))
     }
 
     /** 查询续播进度：有未看完进度时播放提示改为“继续播放”；播放器返回后刷新。 */

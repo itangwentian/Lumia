@@ -49,6 +49,7 @@ class HomeAdapter(
     private val posterPositionsById = HashMap<Long, MutableList<Int>>()
     private val posterPositionsByCacheKey = HashMap<String, MutableList<Int>>()
     private var continueRowIndex = -1
+    private var continueHolder: ContinueHolder? = null
 
     private var diffJob: Job? = null
     private var diffing = false
@@ -87,7 +88,7 @@ class HomeAdapter(
                 onContinueClick,
                 onContinueLongPress,
                 onCoverVisible,
-            )
+            ).also { continueHolder = it }
             else -> MessageHolder(inflater.inflate(R.layout.item_home_message, parent, false))
         }
     }
@@ -118,6 +119,11 @@ class HomeAdapter(
     /** 回收池容量调优：6 列海报快速滚动时避免频繁销毁/重建条目视图。 */
     fun configureRecycledViewPool(pool: RecyclerView.RecycledViewPool) {
         pool.setMaxRecycledViews(TYPE_POSTER, MAX_POSTER_POOL)
+    }
+
+    /** 返回首页时历史栏始终从最新记录（最左侧）开始显示。 */
+    fun scrollContinueToStart() {
+        continueHolder?.scrollToStart()
     }
 
     /**
@@ -445,6 +451,7 @@ class HomeAdapter(
     ) : RecyclerView.ViewHolder(view) {
 
         private val list: RecyclerView = view.findViewById(R.id.continue_list)
+        private var continueRowFocused = false
         private val adapter = ContinueAdapter(
             posterLoader,
             titleResolver,
@@ -452,6 +459,18 @@ class HomeAdapter(
             onClick,
             onLongClick,
             onCoverVisible,
+            onContinueFocusChanged = { focused ->
+                if (focused) {
+                    if (!continueRowFocused) {
+                        continueRowFocused = true
+                        scrollToStart()
+                    }
+                } else {
+                    list.post {
+                        if (list.findFocus() == null) continueRowFocused = false
+                    }
+                }
+            },
         )
         private var firstItemId: Long? = null
 
@@ -470,6 +489,11 @@ class HomeAdapter(
             } else {
                 adapter.submitList(cards)
             }
+        }
+
+        fun scrollToStart() {
+            list.stopScroll()
+            list.scrollToPosition(0)
         }
 
         fun recycle() {
@@ -502,6 +526,7 @@ class ContinueAdapter(
     private val onClick: (ContinueItem) -> Unit,
     private val onLongClick: (ContinueItem) -> Unit = {},
     private val onCoverVisible: (Long) -> Unit = {},
+    private val onContinueFocusChanged: (Boolean) -> Unit = {},
 ) : ListAdapter<ContinueCard, ContinueAdapter.Holder>(Diff) {
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder =
@@ -532,6 +557,7 @@ class ContinueAdapter(
                 true
             }
             view.setOnFocusChangeListener { _, focused ->
+                onContinueFocusChanged(focused)
                 view.animate()
                     .scaleX(if (focused) 1.06f else 1f)
                     .scaleY(if (focused) 1.06f else 1f)
@@ -572,6 +598,19 @@ class ContinueAdapter(
                 coverJob = null
                 if (cover == null || cover.version <= 0) {
                     image.setImageDrawable(null)
+                    val coverBindingKey = key
+                    coverJob = scope.launch {
+                        // 封面尚未持久化时，先直接使用 DLNA/元数据封面，避免必须重启首页才显示。
+                        val bitmap = posterLoader.loadForMedia(
+                            title = media.title,
+                            url = media.albumArtUrl,
+                            targetWidth = 480,
+                            targetHeight = 270,
+                            durationMs = media.durationMs,
+                            priority = PosterLoader.continuePriority(position),
+                        )
+                        if (loadedKey == coverBindingKey && bitmap != null) image.setImageBitmap(bitmap)
+                    }
                 } else {
                     val cached = posterLoader.peekSaved(cover.mediaKey, cover.version, 480, 270)
                     if (cached != null) {

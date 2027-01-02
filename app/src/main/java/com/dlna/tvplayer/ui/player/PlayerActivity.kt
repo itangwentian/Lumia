@@ -52,6 +52,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.Normalizer
 
 /**
  * 全屏播放页（任务 5.x）。
@@ -77,13 +78,14 @@ class PlayerActivity : ComponentActivity() {
         private const val PAUSE_BADGE_SHOW_MS = 180L
         private const val PAUSE_BADGE_HIDE_MS = 120L
         private const val PAUSE_BADGE_SCALE_FROM = 0.82f
+        const val RESULT_MEDIA_ID = "player_result_media_id"
 
         fun start(context: Context, mediaId: Long) {
-            context.startActivity(
-                Intent(context, PlayerActivity::class.java)
-                    .putExtra(EXTRA_MEDIA_ID, mediaId),
-            )
+            context.startActivity(createIntent(context, mediaId))
         }
+
+        fun createIntent(context: Context, mediaId: Long): Intent =
+            Intent(context, PlayerActivity::class.java).putExtra(EXTRA_MEDIA_ID, mediaId)
     }
 
     private lateinit var binding: ActivityPlayerBinding
@@ -260,7 +262,80 @@ class PlayerActivity : ComponentActivity() {
                 Toast.makeText(this@PlayerActivity, message, Toast.LENGTH_SHORT).show()
             }
         }
+        lifecycleScope.launch {
+            session.completedMedia.collect { completedId ->
+                if (completedId == mediaId && !isFinishing) playNextRelatedEpisode(completedId)
+            }
+        }
     }
+
+    /** 仅对能从文件名明确解析出同一剧名和集数的电视剧自动续播，避免把普通影片串起来。 */
+    private fun playNextRelatedEpisode(completedId: Long) {
+        lifecycleScope.launch {
+            val nextId = withContext(Dispatchers.IO) {
+                val current = container.mediaStore.byId(completedId) ?: return@withContext null
+                val group = HomeListBuilder.groupVideosOf(container.mediaStore, current)
+                val currentRequest = CoverQuery.fromTitle(current.title, current.durationMs)
+                    ?: return@withContext null
+                val currentMeta = runCatching {
+                    container.mediaMetadata.getOrFetch(currentRequest)
+                }.getOrNull()
+                val currentEpisode = currentMeta?.episodeNumber ?: currentRequest.episode
+                    ?: return@withContext null
+                val currentSeason = currentMeta?.seasonNumber ?: currentRequest.season ?: 1
+                val currentSeriesKeys = seriesKeys(currentRequest.title, currentMeta)
+                val currentTmdbId = currentMeta?.tmdbId
+                val related = mutableListOf<Triple<StoredMedia, Int, Int>>()
+                for (media in group) {
+                    val request = CoverQuery.fromTitle(media.title, media.durationMs) ?: continue
+                    val meta = runCatching {
+                        container.mediaMetadata.getOrFetch(request)
+                    }
+                        .getOrNull()
+                    if (meta?.tmdbType == "movie") continue
+                    val episode = meta?.episodeNumber ?: request.episode ?: continue
+                    val season = meta?.seasonNumber ?: request.season ?: 1
+                    val sameTmdbSeries = currentTmdbId != null && meta?.tmdbId == currentTmdbId
+                    val sameTitle = seriesKeys(request.title, meta).any(currentSeriesKeys::contains)
+                    if (sameTmdbSeries || sameTitle) related += Triple(media, season, episode)
+                }
+                related.asSequence().filter { (_, season, episode) ->
+                        season > currentSeason || (season == currentSeason && episode > currentEpisode)
+                    }
+                    .sortedWith(compareBy<Triple<StoredMedia, Int, Int>> { it.second }
+                        .thenBy { it.third }
+                        .thenBy { it.first.title.lowercase() })
+                    .firstOrNull()?.first?.id
+            }
+            if (nextId != null && !isFinishing && mediaId == completedId) {
+                mediaId = nextId
+                resumeHintShown = false
+                dismissResumeHint()
+                lastShownError = null
+                lastTracksVersion = -1
+                session.openFullscreen(nextId)
+                attachIfFullscreen()
+            } else if (!isFinishing && mediaId == completedId) {
+                // 没有后续集时才结束全屏会话，保留“无缝续播”的结束事件窗口。
+                session.exitAndRelease()
+                finish()
+            }
+        }
+    }
+
+    private fun normalizeSeriesTitle(title: String): String =
+        Normalizer.normalize(title, Normalizer.Form.NFKC)
+            .lowercase()
+            .filter(Char::isLetterOrDigit)
+
+    private fun seriesKeys(title: String, meta: com.dlna.tvplayer.metadata.MediaMetadata?): Set<String> =
+        buildSet {
+            add(normalizeSeriesTitle(title))
+            meta?.title?.takeIf { it.isNotBlank() }?.let { add(normalizeSeriesTitle(it)) }
+            meta?.aliases.orEmpty().forEach { alias ->
+                if (alias.isNotBlank()) add(normalizeSeriesTitle(alias))
+            }
+        }.filter(String::isNotBlank).toSet()
 
     // ---------------- 会话状态渲染 ----------------
 
@@ -1454,5 +1529,12 @@ class PlayerActivity : ComponentActivity() {
         hideHandler.removeCallbacks(hideResumeHintRunnable)
         session.detachOutput(this)
         super.onDestroy()
+    }
+
+    override fun finish() {
+        if (mediaId > 0L) {
+            setResult(RESULT_OK, Intent().putExtra(RESULT_MEDIA_ID, mediaId))
+        }
+        super.finish()
     }
 }

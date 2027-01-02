@@ -992,6 +992,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         miniPlayerHost.onResume()
         viewModel.onForeground()
+        binding.homeGrid.post { homeAdapter.scrollContinueToStart() }
         // 从设置页返回时开关可能变化，立即应用或恢复默认背景。
         updateBackdropForFocusedMedia()
     }

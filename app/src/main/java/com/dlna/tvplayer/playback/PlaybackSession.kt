@@ -135,6 +135,10 @@ class PlaybackSession(
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
+    /** 鐗囧畬鎴愪簨浠讹紝鐢辩帺瀹堕〉鍐冲畾鏄惁鑷姩鎾斁涓嬩竴闆嗐€?*/
+    private val _completedMedia = MutableSharedFlow<Long>(extraBufferCapacity = 2)
+    val completedMedia: SharedFlow<Long> = _completedMedia.asSharedFlow()
+
     private var engine: PlayerEngine? = null
 
     @Volatile
@@ -785,9 +789,12 @@ class PlaybackSession(
             }
 
             PlayerState.Ended -> {
+                val completedId = _state.value.mediaId
                 _state.update { it.copy(playerState = state) }
                 saveProgressNow(force = true, finished = true)
-                clearSession()
+                if (completedId > 0L) _completedMedia.tryEmit(completedId)
+                // 全屏播放交给播放页决定是否续播下一集，避免先清空会话导致页面在收到完成事件前退出。
+                if (_state.value.mode != PlaybackMode.FULLSCREEN) clearSession()
             }
 
             is PlayerState.Failed -> handleFailed(state)
