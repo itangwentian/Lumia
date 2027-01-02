@@ -135,7 +135,7 @@ class PlaybackSession(
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
-    /** 鐗囧畬鎴愪簨浠讹紝鐢辩帺瀹堕〉鍐冲畾鏄惁鑷姩鎾斁涓嬩竴闆嗐€?*/
+    /** 影片播放完成事件，由播放页决定是否自动播放下一集。 */
     private val _completedMedia = MutableSharedFlow<Long>(extraBufferCapacity = 2)
     val completedMedia: SharedFlow<Long> = _completedMedia.asSharedFlow()
 

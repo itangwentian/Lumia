@@ -329,12 +329,33 @@ class PlaybackSessionTest {
     }
 
     @Test
-    fun playingEndedSavesWatchedDurationAndReleases() {
+    fun playingEndedInFullscreenSavesWatchedDurationAndEmitsCompletion() {
+        val completed = mutableListOf<Long>()
+        scope.launch { session.completedMedia.collect { completed += it } }
         deps.snapshots[1L] = snapshot(1, "影片 A")
         session.openFullscreen(1L)
         val engine = deps.engines[0]
-        engine.emitProgress(50_000L, 100_000L)
+        engine.emitProgress(100_000L, 100_000L)
 
+        engine.emitState(PlayerState.Ended)
+
+        // 全屏播放完成时保留会话等待播放页判断是否自动续播下一集。
+        assertFalse(engine.released)
+        assertEquals(SavedProgress(1L, 100_000L, 100_000L), deps.saved.last())
+        assertEquals(listOf(1L), completed)
+        assertEquals(PlaybackMode.FULLSCREEN, session.state.value.mode)
+        assertEquals(1L, session.state.value.mediaId)
+    }
+
+    @Test
+    fun miniEndedSavesWatchedDurationAndReleases() {
+        deps.snapshots[1L] = snapshot(1, "影片 A")
+        session.openFullscreen(1L)
+        val engine = deps.engines[0]
+        engine.emitProgress(40_000L, 100_000L)
+        assertTrue(session.enterMini())
+
+        engine.emitProgress(100_000L, 100_000L)
         engine.emitState(PlayerState.Ended)
 
         assertTrue(engine.released)
